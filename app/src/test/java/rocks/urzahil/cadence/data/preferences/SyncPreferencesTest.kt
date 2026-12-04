@@ -1,5 +1,6 @@
 package rocks.urzahil.cadence.data.preferences
 
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -34,6 +35,15 @@ class SyncPreferencesTest {
             assertEquals(0L, it.lastSubscriptionSyncSec)
             assertEquals(0L, it.lastEpisodeSyncSec)
         }
+    }
+
+    @Test
+    fun podcastListLayoutDefaultsToGridAndPersists() = runBlocking {
+        val prefs = testSyncPreferences(tmp.newFolder())
+        assertEquals(PodcastListLayout.GRID, prefs.podcastListLayout.first())
+
+        prefs.setPodcastListLayout(PodcastListLayout.LIST)
+        assertEquals(PodcastListLayout.LIST, prefs.podcastListLayout.first())
     }
 
     @Test

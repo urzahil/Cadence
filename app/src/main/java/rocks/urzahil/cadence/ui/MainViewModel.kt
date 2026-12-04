@@ -10,6 +10,7 @@ import rocks.urzahil.cadence.data.local.EpisodeWithPodcast
 import rocks.urzahil.cadence.data.local.PodcastEntity
 import rocks.urzahil.cadence.data.preferences.GPodderConfig
 import rocks.urzahil.cadence.data.preferences.PlaybackPreferences
+import rocks.urzahil.cadence.data.preferences.PodcastListLayout
 import rocks.urzahil.cadence.data.repository.PodcastRepository
 import rocks.urzahil.cadence.playback.PlaybackController
 import rocks.urzahil.cadence.playback.PlaybackPosition
@@ -78,6 +79,9 @@ class MainViewModel(
     val playbackPreferences: StateFlow<PlaybackPreferences> = repository.syncPreferences.playbackPreferences
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), PlaybackPreferences())
 
+    val podcastListLayout: StateFlow<PodcastListLayout> = repository.syncPreferences.podcastListLayout
+        .stateIn(viewModelScope, SharingStarted.Eagerly, PodcastListLayout.GRID)
+
     val lastFeedRefreshEpochMs: StateFlow<Long> = repository.syncPreferences.lastFeedRefreshEpochMs
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), 0L)
 
@@ -107,6 +111,10 @@ class MainViewModel(
 
     fun setFilter(filter: EpisodeFilter) {
         _selectedFilter.value = filter
+    }
+
+    fun setPodcastListLayout(layout: PodcastListLayout) {
+        viewModelScope.launch { repository.syncPreferences.setPodcastListLayout(layout) }
     }
 
     fun setSkipBackwardSec(seconds: Int) {

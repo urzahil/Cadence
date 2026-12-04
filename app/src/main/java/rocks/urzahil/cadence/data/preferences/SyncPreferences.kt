@@ -53,6 +53,15 @@ data class PlaybackPreferences(
     val autoDeletePlayedHours: Int = 24
 )
 
+/** How the subscribed podcasts are laid out on the Podcasts tab. */
+enum class PodcastListLayout {
+    /** Two columns of large artwork cards. */
+    GRID,
+
+    /** One row per show: small artwork on the left, title and author on the right. */
+    LIST
+}
+
 class SyncPreferences(
     private val dataStore: DataStore<Preferences>,
     private val credentialCipher: CredentialCipher
@@ -75,6 +84,7 @@ class SyncPreferences(
         val AUTO_DOWNLOAD_WIFI_ONLY = booleanPreferencesKey("auto_download_wifi_only")
         val AUTO_DELETE_PLAYED_DOWNLOADS = booleanPreferencesKey("auto_delete_played_downloads")
         val AUTO_DELETE_PLAYED_HOURS = intPreferencesKey("auto_delete_played_hours")
+        val PODCAST_LIST_LAYOUT = stringPreferencesKey("podcast_list_layout")
     }
 
     val gPodderConfig: Flow<GPodderConfig> = dataStore.data.map { prefs ->
@@ -103,6 +113,12 @@ class SyncPreferences(
             autoDeletePlayedDownloads = prefs[Keys.AUTO_DELETE_PLAYED_DOWNLOADS] ?: false,
             autoDeletePlayedHours = prefs[Keys.AUTO_DELETE_PLAYED_HOURS] ?: 24
         )
+    }
+
+    val podcastListLayout: Flow<PodcastListLayout> = dataStore.data.map { prefs ->
+        prefs[Keys.PODCAST_LIST_LAYOUT]
+            ?.let { stored -> PodcastListLayout.entries.firstOrNull { it.name == stored } }
+            ?: PodcastListLayout.GRID
     }
 
     suspend fun getGPodderConfig(): GPodderConfig = gPodderConfig.first()
@@ -206,6 +222,12 @@ class SyncPreferences(
     suspend fun setAutoDeletePlayedHours(hours: Int) {
         dataStore.edit { prefs ->
             prefs[Keys.AUTO_DELETE_PLAYED_HOURS] = hours.coerceIn(1, 720)
+        }
+    }
+
+    suspend fun setPodcastListLayout(layout: PodcastListLayout) {
+        dataStore.edit { prefs ->
+            prefs[Keys.PODCAST_LIST_LAYOUT] = layout.name
         }
     }
 
