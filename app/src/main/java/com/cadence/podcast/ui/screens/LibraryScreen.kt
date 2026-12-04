@@ -1,6 +1,7 @@
 package com.cadence.podcast.ui.screens
 
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -43,6 +44,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -55,7 +60,7 @@ fun LibraryScreen(
     isRefreshing: Boolean,
     isBusy: Boolean,
     onRefresh: () -> Unit,
-    onSubscribeFeed: (String, () -> Unit) -> Unit,
+    onSubscribeFeed: (url: String, onResult: (error: String?) -> Unit) -> Unit,
     onOpenPodcast: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -136,7 +141,7 @@ fun LibraryScreen(
                         start = 16.dp,
                         end = 16.dp,
                         top = 8.dp,
-                        bottom = 120.dp
+                        bottom = 88.dp // clears the FAB
                     ),
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -144,15 +149,14 @@ fun LibraryScreen(
                 ) {
                     items(podcasts, key = { it.feedUrl }) { podcast ->
                         ElevatedCard(
+                            onClick = { onOpenPodcast(podcast.feedUrl) },
                             shape = MaterialTheme.shapes.large,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { onOpenPodcast(podcast.feedUrl) }
+                            modifier = Modifier.fillMaxWidth()
                         ) {
                             Column(modifier = Modifier.padding(10.dp)) {
                                 PodcastArtwork(
                                     url = podcast.artworkUrl,
-                                    contentDescription = podcast.title,
+                                    contentDescription = null,
                                     cornerRadius = 18.dp,
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -184,11 +188,16 @@ fun LibraryScreen(
     }
 
     if (showAddDialog) {
+        var error by remember { mutableStateOf<String?>(null) }
         AddRssDialog(
             isBusy = isBusy,
+            error = error,
             onDismiss = { if (!isBusy) showAddDialog = false },
             onConfirm = { url ->
-                onSubscribeFeed(url) { showAddDialog = false }
+                error = null
+                onSubscribeFeed(url) { result ->
+                    if (result == null) showAddDialog = false else error = result
+                }
             }
         )
     }
@@ -197,6 +206,7 @@ fun LibraryScreen(
 @Composable
 private fun AddRssDialog(
     isBusy: Boolean,
+    error: String?,
     onDismiss: () -> Unit,
     onConfirm: (String) -> Unit
 ) {
@@ -221,6 +231,10 @@ private fun AddRssDialog(
                     placeholder = { Text("https://example.com/feed.xml") },
                     singleLine = true,
                     enabled = !isBusy,
+                    isError = error != null,
+                    supportingText = error?.let { message -> { Text(message) } },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Done),
+                    keyboardActions = KeyboardActions(onDone = { if (feedUrl.isNotBlank() && !isBusy) onConfirm(feedUrl) }),
                     modifier = Modifier.fillMaxWidth()
                 )
             }
@@ -232,7 +246,9 @@ private fun AddRssDialog(
             ) {
                 if (isBusy) {
                     CircularProgressIndicator(
-                        modifier = Modifier.size(18.dp),
+                        modifier = Modifier
+                            .size(18.dp)
+                            .semantics { contentDescription = "Subscribing" },
                         strokeWidth = 2.dp
                     )
                 } else {

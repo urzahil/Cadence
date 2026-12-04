@@ -3,7 +3,6 @@ package com.cadence.podcast.ui.components
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.spring
-import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -19,7 +18,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -42,8 +40,10 @@ import androidx.compose.material.icons.rounded.RadioButtonUnchecked
 import androidx.compose.material.icons.rounded.Replay10
 import androidx.compose.material.icons.rounded.Replay30
 import androidx.compose.material.icons.rounded.Replay5
+import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Wifi
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -53,24 +53,25 @@ import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
+import androidx.compose.material3.IconToggleButton
 import androidx.compose.material3.LinearWavyProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
-import androidx.compose.material3.SliderState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.SwipeToDismissBox
 import androidx.compose.material3.SwipeToDismissBoxValue
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.material3.rememberSwipeToDismissBoxState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.key
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -79,6 +80,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -86,13 +89,22 @@ import coil3.compose.AsyncImage
 import com.cadence.podcast.data.local.DownloadState
 import com.cadence.podcast.data.local.EpisodeEntity
 import com.cadence.podcast.data.local.EpisodeWithPodcast
+import com.cadence.podcast.playback.PlaybackPosition
 import com.cadence.podcast.playback.PlaybackUiState
 import com.cadence.podcast.ui.util.FormatUtils
+
+/** Speeds offered by the playback-speed control, cycled in order. */
+val PLAYBACK_SPEEDS = listOf(0.8f, 1.0f, 1.2f, 1.5f, 1.75f, 2.0f)
+
+private val PressSpring = spring<Dp>(
+    stiffness = Spring.StiffnessMediumLow,
+    dampingRatio = Spring.DampingRatioMediumBouncy
+)
 
 @Composable
 fun PodcastArtwork(
     url: String,
-    contentDescription: String,
+    contentDescription: String?,
     modifier: Modifier = Modifier,
     cornerRadius: Dp = 16.dp
 ) {
@@ -120,32 +132,132 @@ fun PodcastArtwork(
     }
 }
 
-@OptIn(ExperimentalFoundationApi::class)
+/** Download / progress+cancel / downloaded+delete chip, shared by every episode surface. */
+@Composable
+fun DownloadChip(
+    episode: EpisodeEntity,
+    onDownload: () -> Unit,
+    onCancel: () -> Unit,
+    onDelete: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    when (episode.downloadState) {
+        DownloadState.NONE, DownloadState.FAILED -> AssistChip(
+            onClick = onDownload,
+            modifier = modifier,
+            label = { Text(if (episode.downloadState == DownloadState.FAILED) "Retry download" else "Download") },
+            leadingIcon = {
+                Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+            }
+        )
+        DownloadState.DOWNLOADING -> {
+            val pct = (episode.downloadProgress * 100).toInt()
+            AssistChip(
+                onClick = onCancel,
+                modifier = modifier.semantics { contentDescription = "Downloading $pct percent. Tap to cancel." },
+                label = { Text("Downloading $pct%") },
+                leadingIcon = {
+                    CircularProgressIndicator(
+                        progress = { episode.downloadProgress },
+                        modifier = Modifier.size(16.dp),
+                        strokeWidth = 2.dp
+                    )
+                },
+                trailingIcon = {
+                    Icon(Icons.Rounded.Close, contentDescription = null, modifier = Modifier.size(16.dp))
+                }
+            )
+        }
+        DownloadState.DOWNLOADED -> AssistChip(
+            onClick = onDelete,
+            modifier = modifier.semantics { contentDescription = "Downloaded. Tap to delete the download." },
+            label = { Text("Downloaded") },
+            leadingIcon = {
+                Icon(
+                    imageVector = Icons.Rounded.DownloadDone,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(18.dp)
+                )
+            },
+            trailingIcon = {
+                Icon(Icons.Rounded.DeleteOutline, contentDescription = null, modifier = Modifier.size(16.dp))
+            }
+        )
+    }
+}
+
+@Composable
+fun PlayedToggle(
+    isPlayed: Boolean,
+    onToggle: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    IconToggleButton(checked = isPlayed, onCheckedChange = { onToggle() }, modifier = modifier) {
+        Icon(
+            imageVector = Icons.Rounded.CheckCircle,
+            contentDescription = if (isPlayed) "Played. Mark as unplayed" else "Mark as played",
+            tint = if (isPlayed) {
+                MaterialTheme.colorScheme.primary
+            } else {
+                MaterialTheme.colorScheme.outline.copy(alpha = 0.55f)
+            }
+        )
+    }
+}
+
+@Composable
+fun ConfirmDialog(
+    title: String,
+    text: String,
+    confirmLabel: String,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(title) },
+        text = { Text(text) },
+        confirmButton = {
+            TextButton(onClick = {
+                onConfirm()
+                onDismiss()
+            }) { Text(confirmLabel) }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        }
+    )
+}
+
+/**
+ * Tapping the card calls [onClick] (open details, or toggle selection in selection mode);
+ * the round button plays/pauses. [livePosition] is read only when this is the current
+ * episode, so position ticks recompose just this card.
+ */
 @Composable
 fun EpisodeCard(
     item: EpisodeWithPodcast,
     isCurrentEpisode: Boolean,
     isPlaying: Boolean,
+    livePosition: State<PlaybackPosition>?,
+    onClick: () -> Unit,
     onPlayClick: () -> Unit,
     onDownloadClick: () -> Unit,
     onCancelDownloadClick: () -> Unit,
     onDeleteDownloadClick: () -> Unit,
     onTogglePlayedClick: () -> Unit,
-    currentPositionMs: Long = item.episode.positionMs,
-    currentDurationMs: Long = item.episode.durationMs,
+    modifier: Modifier = Modifier,
     isSelected: Boolean = false,
     inSelectionMode: Boolean = false,
     onLongClick: (() -> Unit)? = null,
-    onOpenPodcastClick: (() -> Unit)? = null,
-    modifier: Modifier = Modifier
+    onOpenPodcastClick: (() -> Unit)? = null
 ) {
     val episode = item.episode
-    val effectivePosMs = if (isCurrentEpisode) currentPositionMs else episode.positionMs
-    val effectiveDurMs = if (isCurrentEpisode && currentDurationMs > 0L) currentDurationMs else episode.durationMs
     val artworkUrl = episode.artworkUrl.ifBlank { item.podcast.artworkUrl }
     val playCorner by animateDpAsState(
         targetValue = if (isCurrentEpisode && isPlaying) 14.dp else 24.dp,
-        animationSpec = spring(stiffness = Spring.StiffnessMediumLow, dampingRatio = Spring.DampingRatioMediumBouncy),
+        animationSpec = PressSpring,
         label = "episodePlayCorner"
     )
 
@@ -162,18 +274,16 @@ fun EpisodeCard(
             .fillMaxWidth()
             .then(
                 if (isSelected) {
-                    Modifier.border(
-                        width = 1.5.dp,
-                        color = MaterialTheme.colorScheme.primary,
-                        shape = MaterialTheme.shapes.large
-                    )
+                    Modifier.border(1.5.dp, MaterialTheme.colorScheme.primary, MaterialTheme.shapes.large)
                 } else {
                     Modifier
                 }
             )
             .clip(MaterialTheme.shapes.large)
             .combinedClickable(
-                onClick = onPlayClick,
+                onClickLabel = if (inSelectionMode) "Toggle selection" else "Open episode details",
+                onLongClickLabel = if (onLongClick != null) "Select" else null,
+                onClick = onClick,
                 onLongClick = onLongClick
             )
     ) {
@@ -184,13 +294,20 @@ fun EpisodeCard(
             ) {
                 PodcastArtwork(
                     url = artworkUrl,
-                    contentDescription = item.podcast.title,
+                    contentDescription = null,
                     cornerRadius = 16.dp,
                     modifier = Modifier
                         .size(56.dp)
-                        .let { mod ->
-                            if (onOpenPodcastClick != null) mod.clickable(onClick = onOpenPodcastClick) else mod
-                        }
+                        .then(
+                            if (onOpenPodcastClick != null && !inSelectionMode) {
+                                Modifier.clickable(
+                                    onClickLabel = "Open ${item.podcast.title}",
+                                    onClick = onOpenPodcastClick
+                                )
+                            } else {
+                                Modifier
+                            }
+                        )
                 )
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
@@ -213,31 +330,15 @@ fun EpisodeCard(
                         overflow = TextOverflow.Ellipsis
                     )
                     Spacer(Modifier.height(4.dp))
-                    val context = LocalContext.current
-                    val metaText = buildString {
-                        val date = FormatUtils.formatDateShort(context, episode.publishedAtEpochMs)
-                        if (date.isNotBlank()) append(date)
-                        if (episode.durationMs > 0) {
-                            if (isNotEmpty()) append(" • ")
-                            append(FormatUtils.formatDuration(episode.durationMs))
-                        }
-                        if (episode.downloadState == DownloadState.DOWNLOADED) {
-                            if (isNotEmpty()) append(" • ")
-                            append("Offline")
-                        }
-                    }
                     Text(
-                        text = metaText,
+                        text = episodeMetaText(episode),
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
 
                 if (inSelectionMode) {
-                    IconButton(
-                        onClick = onPlayClick,
-                        modifier = Modifier.size(46.dp)
-                    ) {
+                    IconButton(onClick = onClick, modifier = Modifier.size(46.dp)) {
                         Icon(
                             imageVector = if (isSelected) Icons.Rounded.CheckCircle else Icons.Rounded.RadioButtonUnchecked,
                             contentDescription = if (isSelected) "Selected" else "Not selected",
@@ -269,38 +370,30 @@ fun EpisodeCard(
                     ) {
                         Icon(
                             imageVector = if (isCurrentEpisode && isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                            contentDescription = if (isCurrentEpisode && isPlaying) "Pause" else "Play"
+                            contentDescription = if (isCurrentEpisode && isPlaying) {
+                                "Pause ${episode.title}"
+                            } else {
+                                "Play ${episode.title}"
+                            }
                         )
                     }
                 }
             }
 
-            if (effectivePosMs > 0 && effectiveDurMs > 0 && !episode.isPlayed) {
+            val position = if (isCurrentEpisode && livePosition != null) {
+                val live = livePosition.value
+                PlaybackPosition(
+                    positionMs = live.positionMs,
+                    durationMs = live.durationMs.takeIf { it > 0L } ?: episode.durationMs
+                )
+            } else {
+                PlaybackPosition(episode.positionMs, episode.durationMs)
+            }
+            if (position.positionMs > 0 && position.durationMs > 0 && !episode.isPlayed) {
                 Spacer(Modifier.height(10.dp))
-                val progress = (effectivePosMs.toFloat() / effectiveDurMs.toFloat()).coerceIn(0f, 1f)
-                val remainingMs = (effectiveDurMs - effectivePosMs).coerceAtLeast(0L)
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "${FormatUtils.formatDuration(effectivePosMs)} played",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.primary
-                    )
-                    Text(
-                        text = "${FormatUtils.formatDuration(remainingMs)} left",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-                Spacer(Modifier.height(4.dp))
-                LinearWavyProgressIndicator(
-                    progress = { progress },
-                    modifier = Modifier.fillMaxWidth(),
-                    stopSize = 0.dp,
-                    amplitude = { if (isCurrentEpisode && isPlaying) 1f else 0f }
+                EpisodeProgress(
+                    position = position,
+                    animate = isCurrentEpisode && isPlaying
                 )
             }
 
@@ -310,85 +403,61 @@ fun EpisodeCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    when (episode.downloadState) {
-                        DownloadState.NONE, DownloadState.FAILED -> {
-                            AssistChip(
-                                onClick = onDownloadClick,
-                                label = {
-                                    Text(if (episode.downloadState == DownloadState.FAILED) "Retry Download" else "Download")
-                                },
-                                leadingIcon = {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Download,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                }
-                            )
-                        }
-                        DownloadState.DOWNLOADING -> {
-                            AssistChip(
-                                onClick = onCancelDownloadClick,
-                                label = {
-                                    val pct = (episode.downloadProgress * 100).toInt()
-                                    Text("Downloading $pct%")
-                                },
-                                leadingIcon = {
-                                    CircularProgressIndicator(
-                                        progress = { episode.downloadProgress },
-                                        modifier = Modifier.size(16.dp),
-                                        strokeWidth = 2.dp
-                                    )
-                                },
-                                trailingIcon = {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Close,
-                                        contentDescription = "Cancel",
-                                        modifier = Modifier.size(16.dp)
-                                    )
-                                }
-                            )
-                        }
-                        DownloadState.DOWNLOADED -> {
-                            AssistChip(
-                                onClick = onDeleteDownloadClick,
-                                label = { Text("Downloaded") },
-                                leadingIcon = {
-                                    Icon(
-                                        imageVector = Icons.Rounded.DownloadDone,
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.primary,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                },
-                                trailingIcon = {
-                                    Icon(
-                                        imageVector = Icons.Rounded.DeleteOutline,
-                                        contentDescription = "Delete download",
-                                        modifier = Modifier.size(16.dp)
-                                    )
-                                }
-                            )
-                        }
-                    }
-                }
-
-                IconButton(onClick = onTogglePlayedClick) {
-                    Icon(
-                        imageVector = Icons.Rounded.CheckCircle,
-                        contentDescription = if (episode.isPlayed) "Mark unplayed" else "Mark played",
-                        tint = if (episode.isPlayed) {
-                            MaterialTheme.colorScheme.primary
-                        } else {
-                            MaterialTheme.colorScheme.outline.copy(alpha = 0.55f)
-                        }
-                    )
-                }
+                DownloadChip(
+                    episode = episode,
+                    onDownload = onDownloadClick,
+                    onCancel = onCancelDownloadClick,
+                    onDelete = onDeleteDownloadClick
+                )
+                PlayedToggle(isPlayed = episode.isPlayed, onToggle = onTogglePlayedClick)
             }
+        }
+    }
+}
+
+@Composable
+fun EpisodeProgress(position: PlaybackPosition, animate: Boolean, modifier: Modifier = Modifier) {
+    val remainingMs = (position.durationMs - position.positionMs).coerceAtLeast(0L)
+    Column(modifier = modifier) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "${FormatUtils.formatDuration(position.positionMs)} played",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.primary
+            )
+            Text(
+                text = "${FormatUtils.formatDuration(remainingMs)} left",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        Spacer(Modifier.height(4.dp))
+        LinearWavyProgressIndicator(
+            progress = { position.progress },
+            modifier = Modifier.fillMaxWidth(),
+            stopSize = 0.dp,
+            amplitude = { if (animate) 1f else 0f }
+        )
+    }
+}
+
+@Composable
+fun episodeMetaText(episode: EpisodeEntity): String {
+    val context = LocalContext.current
+    return buildString {
+        val date = FormatUtils.formatDateShort(context, episode.publishedAtEpochMs)
+        if (date.isNotBlank()) append(date)
+        if (episode.durationMs > 0) {
+            if (isNotEmpty()) append(" • ")
+            append(FormatUtils.formatDuration(episode.durationMs))
+        }
+        if (episode.downloadState == DownloadState.DOWNLOADED) {
+            if (isNotEmpty()) append(" • ")
+            append("Offline")
         }
     }
 }
@@ -396,6 +465,7 @@ fun EpisodeCard(
 @Composable
 fun MiniPlayerBar(
     playbackState: PlaybackUiState,
+    position: State<PlaybackPosition>,
     onTogglePlayPause: () -> Unit,
     onOpenNowPlaying: () -> Unit,
     onDismiss: () -> Unit,
@@ -405,7 +475,7 @@ fun MiniPlayerBar(
     val artworkUrl = current.episode.artworkUrl.ifBlank { current.podcast.artworkUrl }
     val playCorner by animateDpAsState(
         targetValue = if (playbackState.isPlaying) 12.dp else 22.dp,
-        animationSpec = spring(stiffness = Spring.StiffnessMediumLow, dampingRatio = Spring.DampingRatioMediumBouncy),
+        animationSpec = PressSpring,
         label = "miniPlayCorner"
     )
 
@@ -436,7 +506,7 @@ fun MiniPlayerBar(
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Stop,
-                        contentDescription = "Stop and dismiss",
+                        contentDescription = null,
                         tint = MaterialTheme.colorScheme.onErrorContainer
                     )
                 }
@@ -450,7 +520,7 @@ fun MiniPlayerBar(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 12.dp, vertical = 6.dp)
-                    .clickable(onClick = onOpenNowPlaying)
+                    .clickable(onClickLabel = "Open player", onClick = onOpenNowPlaying)
             ) {
                 Column {
                     Row(
@@ -462,7 +532,7 @@ fun MiniPlayerBar(
                     ) {
                         PodcastArtwork(
                             url = artworkUrl,
-                            contentDescription = current.podcast.title,
+                            contentDescription = null,
                             cornerRadius = 14.dp,
                             modifier = Modifier.size(46.dp)
                         )
@@ -479,7 +549,7 @@ fun MiniPlayerBar(
                             ) {
                                 Icon(
                                     imageVector = if (playbackState.isOfflinePlayback) Icons.Rounded.DownloadDone else Icons.Rounded.Wifi,
-                                    contentDescription = null,
+                                    contentDescription = if (playbackState.isOfflinePlayback) "Playing offline" else "Streaming",
                                     tint = MaterialTheme.colorScheme.primary,
                                     modifier = Modifier.size(14.dp)
                                 )
@@ -499,7 +569,9 @@ fun MiniPlayerBar(
                         ) {
                             if (playbackState.isBuffering) {
                                 CircularProgressIndicator(
-                                    modifier = Modifier.size(20.dp),
+                                    modifier = Modifier
+                                        .size(20.dp)
+                                        .semantics { contentDescription = "Buffering" },
                                     color = MaterialTheme.colorScheme.onPrimary,
                                     strokeWidth = 2.dp
                                 )
@@ -510,9 +582,17 @@ fun MiniPlayerBar(
                                 )
                             }
                         }
+                        IconButton(onClick = onDismiss, modifier = Modifier.size(40.dp)) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = "Stop playback",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                     }
                     LinearWavyProgressIndicator(
-                        progress = { playbackState.progress },
+                        // Read in the lambda (draw phase), so ticks don't recompose the bar.
+                        progress = { position.value.progress },
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = 16.dp)
@@ -529,6 +609,7 @@ fun MiniPlayerBar(
 @Composable
 fun NowPlayingSheet(
     playbackState: PlaybackUiState,
+    position: State<PlaybackPosition>,
     skipBackwardSec: Int,
     skipForwardSec: Int,
     onDismiss: () -> Unit,
@@ -536,6 +617,7 @@ fun NowPlayingSheet(
     onSeekTo: (Long) -> Unit,
     onSkipBackward: () -> Unit,
     onSkipForward: () -> Unit,
+    onSetSpeed: (Float) -> Unit,
     onDownloadEpisode: (EpisodeEntity) -> Unit,
     onCancelDownload: (String) -> Unit,
     onDeleteDownload: (EpisodeEntity) -> Unit
@@ -545,26 +627,12 @@ fun NowPlayingSheet(
         initialValue = SheetValue.Hidden,
         enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded)
     )
-    var isScrubbing by remember { mutableStateOf(false) }
-    var scrubProgress by remember { mutableFloatStateOf(playbackState.progress) }
-    val sliderState = remember { SliderState(value = playbackState.progress) }
-
-    LaunchedEffect(playbackState.progress, isScrubbing) {
-        if (!isScrubbing) {
-            sliderState.value = playbackState.progress
-        }
-    }
-
-    val displayedProgress = if (isScrubbing) scrubProgress else playbackState.progress
-    val displayedPositionMs = if (isScrubbing) {
-        (scrubProgress * playbackState.durationMs).toLong()
-    } else {
-        playbackState.positionMs
-    }
+    // Non-null while the user drags the slider; the live position is ignored meanwhile.
+    var scrubValue by remember { mutableStateOf<Float?>(null) }
 
     val bigButtonCorner by animateDpAsState(
         targetValue = if (playbackState.isPlaying) 24.dp else 40.dp,
-        animationSpec = spring(stiffness = Spring.StiffnessMediumLow, dampingRatio = Spring.DampingRatioMediumBouncy),
+        animationSpec = PressSpring,
         label = "bigPlayCorner"
     )
 
@@ -583,7 +651,7 @@ fun NowPlayingSheet(
         ) {
             PodcastArtwork(
                 url = current.episode.artworkUrl.ifBlank { current.podcast.artworkUrl },
-                contentDescription = current.podcast.title,
+                contentDescription = "Artwork for ${current.podcast.title}",
                 cornerRadius = 28.dp,
                 modifier = Modifier
                     .fillMaxWidth(0.76f)
@@ -609,28 +677,29 @@ fun NowPlayingSheet(
 
             Spacer(Modifier.height(18.dp))
 
+            val live = position.value
+            val durationMs = live.durationMs
+            val canSeek = durationMs > 0L
+            val sliderValue = scrubValue ?: live.progress
             Slider(
-                state = sliderState,
-                onValueChange = {
-                    isScrubbing = true
-                    scrubProgress = it
-                    sliderState.value = it
-                },
+                value = sliderValue,
+                onValueChange = { scrubValue = it },
                 onValueChangeFinished = {
-                    isScrubbing = false
-                    onSeekTo((scrubProgress * playbackState.durationMs).toLong())
+                    scrubValue?.let { onSeekTo((it * durationMs).toLong()) }
+                    scrubValue = null
                 },
+                // Unknown duration (some streams): seeking would jump to 0:00, so disable it.
+                enabled = canSeek,
                 track = { state ->
-                    SliderDefaults.Track(
-                        sliderState = state,
-                        drawStopIndicator = null
-                    )
+                    SliderDefaults.Track(sliderState = state, enabled = canSeek, drawStopIndicator = null)
                 },
-                modifier = Modifier.fillMaxWidth()
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .semantics { contentDescription = "Playback position" }
             )
 
-            val isDownloaded = playbackState.isOfflinePlayback ||
-                current.episode.downloadState == DownloadState.DOWNLOADED
+            val displayedPositionMs = scrubValue?.let { (it * durationMs).toLong() } ?: live.positionMs
+            val isDownloaded = current.episode.downloadState == DownloadState.DOWNLOADED
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -641,7 +710,7 @@ fun NowPlayingSheet(
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-                if (!isDownloaded) {
+                if (!playbackState.isOfflinePlayback) {
                     Text(
                         text = "Streaming",
                         style = MaterialTheme.typography.labelMedium,
@@ -649,7 +718,7 @@ fun NowPlayingSheet(
                     )
                 }
                 Text(
-                    text = FormatUtils.formatDuration(playbackState.durationMs),
+                    text = if (canSeek) FormatUtils.formatDuration(durationMs) else "--:--",
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -661,31 +730,11 @@ fun NowPlayingSheet(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(20.dp)
             ) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    FilledTonalIconButton(
-                        onClick = onSkipBackward,
-                        shape = CircleShape,
-                        modifier = Modifier.size(56.dp)
-                    ) {
-                        val backIcon = when (skipBackwardSec) {
-                            5 -> Icons.Rounded.Replay5
-                            10 -> Icons.Rounded.Replay10
-                            30 -> Icons.Rounded.Replay30
-                            else -> Icons.Rounded.FastRewind
-                        }
-                        Icon(
-                            imageVector = backIcon,
-                            contentDescription = "Skip back ${skipBackwardSec}s",
-                            modifier = Modifier.size(28.dp)
-                        )
-                    }
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        text = "-${skipBackwardSec}s",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
+                SkipButton(
+                    seconds = skipBackwardSec,
+                    forward = false,
+                    onClick = onSkipBackward
+                )
 
                 FilledIconButton(
                     onClick = onTogglePlayPause,
@@ -694,7 +743,9 @@ fun NowPlayingSheet(
                 ) {
                     if (playbackState.isBuffering) {
                         CircularProgressIndicator(
-                            modifier = Modifier.size(28.dp),
+                            modifier = Modifier
+                                .size(28.dp)
+                                .semantics { contentDescription = "Buffering" },
                             color = MaterialTheme.colorScheme.onPrimary,
                             strokeWidth = 3.dp
                         )
@@ -707,104 +758,112 @@ fun NowPlayingSheet(
                     }
                 }
 
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    FilledTonalIconButton(
-                        onClick = onSkipForward,
-                        shape = CircleShape,
-                        modifier = Modifier.size(56.dp)
-                    ) {
-                        val forwardIcon = when (skipForwardSec) {
-                            5 -> Icons.Rounded.Forward5
-                            10 -> Icons.Rounded.Forward10
-                            30 -> Icons.Rounded.Forward30
-                            else -> Icons.Rounded.FastForward
-                        }
-                        Icon(
-                            imageVector = forwardIcon,
-                            contentDescription = "Skip forward ${skipForwardSec}s",
-                            modifier = Modifier.size(28.dp)
-                        )
-                    }
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        text = "+${skipForwardSec}s",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
+                SkipButton(
+                    seconds = skipForwardSec,
+                    forward = true,
+                    onClick = onSkipForward
+                )
             }
 
-            if (!isDownloaded) {
-                Spacer(Modifier.height(18.dp))
+            Spacer(Modifier.height(18.dp))
 
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.Center
-                ) {
-                    when (current.episode.downloadState) {
-                        DownloadState.DOWNLOADING -> {
-                            AssistChip(
-                                onClick = { onCancelDownload(current.episode.guid) },
-                                label = {
-                                    val pct = (current.episode.downloadProgress * 100).toInt()
-                                    Text("Downloading $pct%")
-                                },
-                                leadingIcon = {
-                                    CircularProgressIndicator(
-                                        progress = { current.episode.downloadProgress },
-                                        modifier = Modifier.size(16.dp),
-                                        strokeWidth = 2.dp
-                                    )
-                                },
-                                trailingIcon = {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Close,
-                                        contentDescription = "Cancel",
-                                        modifier = Modifier.size(16.dp)
-                                    )
-                                }
-                            )
-                        }
-                        else -> {
-                            AssistChip(
-                                onClick = { onDownloadEpisode(current.episode) },
-                                label = {
-                                    Text(if (current.episode.downloadState == DownloadState.FAILED) "Retry Download" else "Download")
-                                },
-                                leadingIcon = {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Download,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                }
-                            )
-                        }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                val speedLabel = FormatUtils.formatSpeed(playbackState.playbackSpeed)
+                AssistChip(
+                    onClick = { onSetSpeed(nextSpeed(playbackState.playbackSpeed)) },
+                    modifier = Modifier.semantics {
+                        contentDescription = "Playback speed $speedLabel. Tap to change."
+                    },
+                    label = { Text(speedLabel) },
+                    leadingIcon = {
+                        Icon(Icons.Rounded.Speed, contentDescription = null, modifier = Modifier.size(18.dp))
                     }
-                }
+                )
+                DownloadChip(
+                    episode = current.episode,
+                    onDownload = { onDownloadEpisode(current.episode) },
+                    onCancel = { onCancelDownload(current.episode.guid) },
+                    onDelete = { onDeleteDownload(current.episode) }
+                )
+            }
+            if (isDownloaded && !playbackState.isOfflinePlayback) {
+                Text(
+                    text = "Downloaded — plays offline next time",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(top = 4.dp)
+                )
             }
 
             if (current.episode.description.isNotBlank()) {
                 Spacer(Modifier.height(20.dp))
-                Surface(
-                    shape = MaterialTheme.shapes.large,
-                    color = MaterialTheme.colorScheme.surfaceContainerLow,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(modifier = Modifier.padding(16.dp)) {
-                        Text(
-                            text = "Show Notes",
-                            style = MaterialTheme.typography.titleMedium
-                        )
-                        Spacer(Modifier.height(8.dp))
-                        Text(
-                            text = current.episode.description,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
+                ShowNotes(current.episode.description)
+            }
+        }
+    }
+}
+
+/** Next speed in [PLAYBACK_SPEEDS], wrapping around; unknown speeds snap to the next larger one. */
+fun nextSpeed(current: Float): Float =
+    PLAYBACK_SPEEDS.firstOrNull { it > current + 0.001f } ?: PLAYBACK_SPEEDS.first()
+
+@Composable
+private fun SkipButton(seconds: Int, forward: Boolean, onClick: () -> Unit) {
+    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+        FilledTonalIconButton(
+            onClick = onClick,
+            shape = CircleShape,
+            modifier = Modifier.size(56.dp)
+        ) {
+            val icon = if (forward) {
+                when (seconds) {
+                    5 -> Icons.Rounded.Forward5
+                    10 -> Icons.Rounded.Forward10
+                    30 -> Icons.Rounded.Forward30
+                    else -> Icons.Rounded.FastForward
+                }
+            } else {
+                when (seconds) {
+                    5 -> Icons.Rounded.Replay5
+                    10 -> Icons.Rounded.Replay10
+                    30 -> Icons.Rounded.Replay30
+                    else -> Icons.Rounded.FastRewind
                 }
             }
+            Icon(
+                imageVector = icon,
+                contentDescription = if (forward) "Skip forward $seconds seconds" else "Skip back $seconds seconds",
+                modifier = Modifier.size(28.dp)
+            )
+        }
+        Spacer(Modifier.height(4.dp))
+        Text(
+            text = if (forward) "+${seconds}s" else "-${seconds}s",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+    }
+}
+
+@Composable
+fun ShowNotes(description: String, modifier: Modifier = Modifier) {
+    Surface(
+        shape = MaterialTheme.shapes.large,
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        modifier = modifier.fillMaxWidth()
+    ) {
+        Column(modifier = Modifier.padding(16.dp)) {
+            Text(text = "Show Notes", style = MaterialTheme.typography.titleMedium)
+            Spacer(Modifier.height(8.dp))
+            Text(
+                text = description,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
         }
     }
 }

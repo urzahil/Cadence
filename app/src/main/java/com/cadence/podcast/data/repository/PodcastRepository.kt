@@ -3,9 +3,13 @@ package com.cadence.podcast.data.repository
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.net.Uri
+import androidx.room.withTransaction
 import com.cadence.podcast.data.download.EpisodeDownloadManager
 import com.cadence.podcast.data.gpodder.EpisodeActionDto
 import com.cadence.podcast.data.gpodder.GPodderClient
+import com.cadence.podcast.data.gpodder.GPodderException
+import com.cadence.podcast.data.gpodder.GPodderTime
 import com.cadence.podcast.data.local.CadenceDatabase
 import com.cadence.podcast.data.local.EpisodeEntity
 import com.cadence.podcast.data.local.EpisodeWithPodcast
@@ -15,18 +19,23 @@ import com.cadence.podcast.data.local.PodcastEntity
 import com.cadence.podcast.data.opml.OpmlManager
 import com.cadence.podcast.data.preferences.GPodderConfig
 import com.cadence.podcast.data.preferences.SyncPreferences
+import com.cadence.podcast.data.rss.ParsedFeed
 import com.cadence.podcast.data.rss.RssFeedParser
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import java.io.InputStream
+import java.io.ByteArrayInputStream
 import java.time.Instant
-import java.time.format.DateTimeFormatter
+import java.util.concurrent.TimeUnit
+import kotlin.coroutines.cancellation.CancellationException
 
 data class RefreshSummary(
     val feedsRefreshed: Int,
@@ -35,6 +44,8 @@ data class RefreshSummary(
     val gPodderError: String? = null
 )
 
+data class OpmlImportResult(val imported: Int, val failed: Int)
+
 class PodcastRepository(
     private val context: Context,
     private val database: CadenceDatabase,
@@ -42,7 +53,8 @@ class PodcastRepository(
     private val rssFeedParser: RssFeedParser,
     private val gPodderClient: GPodderClient,
     private val downloadManager: EpisodeDownloadManager,
-    val syncPreferences: SyncPreferences
+    val syncPreferences: SyncPreferences,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
 ) {
     private val podcastDao = database.podcastDao()
     private val episodeDao = database.episodeDao()
@@ -50,25 +62,34 @@ class PodcastRepository(
 
     fun observeSubscribedPodcasts(): Flow<List<PodcastEntity>> = podcastDao.observeSubscribedPodcasts()
     fun observePodcast(feedUrl: String): Flow<PodcastEntity?> = podcastDao.observePodcast(feedUrl)
-    fun observeRecentEpisodes(limit: Int = 200): Flow<List<EpisodeWithPodcast>> = episodeDao.observeRecentEpisodes(limit)
+    fun observeUpNext(): Flow<List<EpisodeWithPodcast>> = episodeDao.observeUpNext(UP_NEXT_BACKFILL_MS)
     fun observeEpisodesForPodcast(feedUrl: String): Flow<List<EpisodeWithPodcast>> = episodeDao.observeEpisodesForPodcast(feedUrl)
-    fun observeDownloadedEpisodes(): Flow<List<EpisodeWithPodcast>> = episodeDao.observeDownloadedEpisodes()
+    fun observeEpisode(guid: String): Flow<EpisodeWithPodcast?> = episodeDao.observeEpisode(guid)
     fun observeDownloadedBytes(): Flow<Long> = episodeDao.observeDownloadedBytes()
 
     suspend fun getEpisodeWithPodcast(guid: String): EpisodeWithPodcast? = episodeDao.getEpisodeWithPodcast(guid)
 
+    /** Startup housekeeping: fixes download state left behind by process death or a backup restore. */
+    suspend fun runStartupMaintenance() = withContext(ioDispatcher) {
+        downloadManager.reconcile()
+    }
+
     suspend fun subscribeToFeed(rawFeedUrl: String, queueGPodderChange: Boolean = true): PodcastEntity =
-        withContext(Dispatchers.IO) {
+        withContext(ioDispatcher) {
             val normalizedUrl = normalizeFeedUrl(rawFeedUrl)
             val parsed = fetchAndParseFeed(normalizedUrl)
-            val existing = podcastDao.getPodcast(normalizedUrl)
-            val entity = parsed.podcast.copy(
-                subscribedAtEpochMs = existing?.subscribedAtEpochMs ?: System.currentTimeMillis(),
-                isSubscribed = true
-            )
-            podcastDao.upsertPodcast(entity)
-            upsertEpisodesPreservingLocalState(parsed.episodes)
-            if (queueGPodderChange) {
+            val entity = database.withTransaction {
+                val existing = podcastDao.getPodcast(normalizedUrl)
+                val entity = parsed.podcast.copy(
+                    subscribedAtEpochMs = existing?.takeIf { it.isSubscribed }?.subscribedAtEpochMs
+                        ?: System.currentTimeMillis(),
+                    isSubscribed = true
+                )
+                podcastDao.upsertPodcast(entity)
+                upsertEpisodesPreservingLocalState(parsed.episodes)
+                entity
+            }
+            if (queueGPodderChange && isGPodderConfigured()) {
                 pendingActionDao.upsertSubscriptionChange(
                     PendingSubscriptionChangeEntity(feedUrl = normalizedUrl, isAdd = true)
                 )
@@ -77,32 +98,33 @@ class PodcastRepository(
         }
 
     suspend fun unsubscribeFromFeed(feedUrl: String, queueGPodderChange: Boolean = true) =
-        withContext(Dispatchers.IO) {
-            val episodes = episodeDao.getDownloadedEpisodes().filter { it.podcastFeedUrl == feedUrl }
-            episodes.forEach { downloadManager.deleteDownload(it) }
+        withContext(ioDispatcher) {
+            // Includes in-progress downloads, so they don't finish after the show is gone.
+            episodeDao.getEpisodesWithDownloads(feedUrl).forEach { downloadManager.deleteDownload(it) }
             podcastDao.markUnsubscribed(feedUrl)
-            if (queueGPodderChange) {
+            if (queueGPodderChange && isGPodderConfigured()) {
                 pendingActionDao.upsertSubscriptionChange(
                     PendingSubscriptionChangeEntity(feedUrl = feedUrl, isAdd = false)
                 )
             }
         }
 
-    suspend fun importOpml(inputStream: InputStream): Int = withContext(Dispatchers.IO) {
-        val entries = OpmlManager.parse(inputStream)
-        var importedCount = 0
-        for (entry in entries) {
-            runCatching {
-                subscribeToFeed(entry.feedUrl, queueGPodderChange = true)
-                importedCount++
-            }
+    /** Reads the OPML document itself, so the stream is never used after it is closed. */
+    suspend fun importOpml(uri: Uri): OpmlImportResult = withContext(ioDispatcher) {
+        val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+            ?: throw IllegalArgumentException("Could not open the selected file")
+        val entries = OpmlManager.parse(ByteArrayInputStream(bytes))
+        val results = entries.mapConcurrently(FEED_FETCH_CONCURRENCY) { entry ->
+            runCatchingCancellable { subscribeToFeed(entry.feedUrl, queueGPodderChange = true) }
         }
-        importedCount
+        OpmlImportResult(
+            imported = results.count { it.isSuccess },
+            failed = results.count { it.isFailure }
+        )
     }
 
-    suspend fun exportOpml(): String = withContext(Dispatchers.IO) {
-        val podcasts = podcastDao.getSubscribedPodcasts()
-        OpmlManager.export(podcasts)
+    suspend fun exportOpml(): String = withContext(ioDispatcher) {
+        OpmlManager.export(podcastDao.getSubscribedPodcasts())
     }
 
     fun downloadEpisode(episode: EpisodeEntity) {
@@ -121,49 +143,70 @@ class PodcastRepository(
         downloadManager.clearAllDownloads()
     }
 
+    /**
+     * Persists playback progress. The played flag is read fresh from the database, so a
+     * "mark played/unplayed" made while the episode is playing is never overwritten by a
+     * stale snapshot.
+     *
+     * @param startedMs where the current listening session started (gPodder `started`).
+     */
     suspend fun recordPlaybackProgress(
-        episode: EpisodeEntity,
+        guid: String,
         positionMs: Long,
         durationMs: Long,
-        queueGPodderAction: Boolean = false
-    ) = withContext(Dispatchers.IO) {
+        startedMs: Long,
+        queueGPodderAction: Boolean
+    ) = withContext(ioDispatcher) {
+        val episode = episodeDao.getEpisode(guid) ?: return@withContext
         val resolvedDuration = if (durationMs > 0) durationMs else episode.durationMs
-        val isPlayed = resolvedDuration > 0 && positionMs >= (resolvedDuration * 0.95).toLong()
+        val position = positionMs.coerceAtLeast(0L)
+        val reachedEnd = resolvedDuration > 0 && position >= (resolvedDuration * PLAYED_THRESHOLD).toLong()
         episodeDao.updatePlaybackProgress(
-            guid = episode.guid,
-            positionMs = positionMs.coerceAtLeast(0L),
+            guid = guid,
+            positionMs = position,
             durationMs = resolvedDuration,
-            isPlayed = isPlayed || episode.isPlayed
+            isPlayed = reachedEnd || episode.isPlayed
         )
-        if (queueGPodderAction) {
-            pendingActionDao.insertAction(
+        if (queueGPodderAction && isGPodderConfigured()) {
+            pendingActionDao.replaceActionForEpisode(
                 PendingGPodderActionEntity(
                     podcastFeedUrl = episode.podcastFeedUrl,
                     episodeAudioUrl = episode.audioUrl,
                     action = "play",
-                    timestampIso = DateTimeFormatter.ISO_INSTANT.format(Instant.now()),
-                    startedSec = (episode.positionMs / 1000L).toInt(),
-                    positionSec = (positionMs / 1000L).toInt(),
-                    totalSec = (resolvedDuration / 1000L).toInt().takeIf { it > 0 }
+                    timestampIso = GPodderTime.format(Instant.now()),
+                    startedSec = TimeUnit.MILLISECONDS.toSeconds(startedMs.coerceIn(0L, position)).toInt(),
+                    positionSec = TimeUnit.MILLISECONDS.toSeconds(position).toInt(),
+                    totalSec = TimeUnit.MILLISECONDS.toSeconds(resolvedDuration).toInt().takeIf { it > 0 }
                 )
             )
         }
     }
 
-    suspend fun setEpisodePlayed(episode: EpisodeEntity, isPlayed: Boolean) = withContext(Dispatchers.IO) {
-        episodeDao.setPlayed(episode.guid, isPlayed)
-        val totalSec = (episode.durationMs / 1000L).toInt().takeIf { it > 0 }
-        pendingActionDao.insertAction(
-            PendingGPodderActionEntity(
+    suspend fun setEpisodePlayed(guid: String, isPlayed: Boolean) = withContext(ioDispatcher) {
+        val episode = episodeDao.getEpisode(guid) ?: return@withContext
+        episodeDao.setPlayed(guid, isPlayed)
+        if (!isGPodderConfigured()) return@withContext
+        val totalSec = TimeUnit.MILLISECONDS.toSeconds(episode.durationMs).toInt().takeIf { it > 0 }
+        val action = when {
+            !isPlayed -> PendingGPodderActionEntity(
                 podcastFeedUrl = episode.podcastFeedUrl,
                 episodeAudioUrl = episode.audioUrl,
-                action = if (isPlayed) "play" else "new",
-                timestampIso = DateTimeFormatter.ISO_INSTANT.format(Instant.now()),
+                action = "new", // started/position/total are only defined for "play"
+                timestampIso = GPodderTime.format(Instant.now())
+            )
+            // A completed play can only be expressed when the duration is known.
+            totalSec != null -> PendingGPodderActionEntity(
+                podcastFeedUrl = episode.podcastFeedUrl,
+                episodeAudioUrl = episode.audioUrl,
+                action = "play",
+                timestampIso = GPodderTime.format(Instant.now()),
                 startedSec = 0,
-                positionSec = if (isPlayed) totalSec ?: 0 else 0,
+                positionSec = totalSec,
                 totalSec = totalSec
             )
-        )
+            else -> null
+        }
+        action?.let { pendingActionDao.replaceActionForEpisode(it) }
     }
 
     suspend fun testAndSaveGPodderConfig(
@@ -171,13 +214,16 @@ class PodcastRepository(
         username: String,
         password: String,
         deviceId: String
-    ) = withContext(Dispatchers.IO) {
+    ) = withContext(ioDispatcher) {
         val candidate = GPodderConfig(
             serverUrl = serverUrl.trim().trimEnd('/'),
             username = username.trim(),
             password = password,
-            deviceId = deviceId.trim().ifBlank { GPodderConfig.defaultDeviceId() }
+            deviceId = deviceId.trim().ifBlank { GPodderConfig.generateDeviceId() }
         )
+        require(GPodderConfig.isValidDeviceId(candidate.deviceId)) {
+            "Device ID may only contain letters, digits, '.', '-' and '_'"
+        }
         gPodderClient.login(candidate)
         gPodderClient.registerDevice(candidate)
         syncPreferences.saveGPodderCredentials(
@@ -188,59 +234,50 @@ class PodcastRepository(
         )
     }
 
-    suspend fun disconnectGPodder() {
+    suspend fun disconnectGPodder() = withContext(ioDispatcher) {
         gPodderClient.clearSession()
         syncPreferences.clearGPodderCredentials()
+        pendingActionDao.clearActions()
+        pendingActionDao.clearSubscriptionChanges()
     }
 
     /**
      * Runs ONLY on app startup or manual user pull-to-refresh / Sync Now.
      * Never scheduled as a background OS job.
      */
-    suspend fun refreshAll(): RefreshSummary = withContext(Dispatchers.IO) {
+    suspend fun refreshAll(): RefreshSummary = withContext(ioDispatcher) {
         var gPodderSynced = false
         var gPodderError: String? = null
 
         val config = syncPreferences.getGPodderConfig()
         if (config.isConfigured) {
-            runCatching {
-                syncWithGPodder(config)
-                gPodderSynced = true
-            }.onFailure { err ->
-                gPodderError = err.message ?: "gPodder sync failed"
-            }
+            runCatchingCancellable { syncWithGPodder(config) }
+                .onSuccess { gPodderSynced = true }
+                .onFailure { err -> gPodderError = describeGPodderError(err) }
         }
 
         val subscribed = podcastDao.getSubscribedPodcasts()
         val playbackPrefs = syncPreferences.getPlaybackPreferences()
         val autoDownloadNew = playbackPrefs.autoDownloadNewEpisodes &&
-            (!playbackPrefs.autoDownloadWifiOnly || isOnWifi())
-        var refreshed = 0
-        var errors = 0
+            (!playbackPrefs.autoDownloadUnmeteredOnly || isOnUnmeteredNetwork())
 
-        coroutineScope {
-            subscribed.map { podcast ->
-                async(Dispatchers.IO) {
-                    runCatching {
-                        val parsed = fetchAndParseFeed(podcast.feedUrl)
-                        podcastDao.upsertPodcast(
-                            parsed.podcast.copy(
-                                subscribedAtEpochMs = podcast.subscribedAtEpochMs,
-                                isSubscribed = true
-                            )
+        val results = subscribed.mapConcurrently(FEED_FETCH_CONCURRENCY) { podcast ->
+            runCatchingCancellable {
+                val parsed = fetchAndParseFeed(podcast.feedUrl)
+                val newEpisodes = database.withTransaction {
+                    podcastDao.upsertPodcast(
+                        parsed.podcast.copy(
+                            subscribedAtEpochMs = podcast.subscribedAtEpochMs,
+                            isSubscribed = true
                         )
-                        val newEpisodes = upsertEpisodesPreservingLocalState(parsed.episodes)
-                        if (autoDownloadNew) {
-                            newEpisodes.forEach { ep ->
-                                if (!ep.isPlayed && ep.audioUrl.isNotBlank()) {
-                                    downloadEpisode(ep)
-                                }
-                            }
-                        }
-                    }
+                    )
+                    upsertEpisodesPreservingLocalState(parsed.episodes)
                 }
-            }.awaitAll().forEach { result ->
-                if (result.isSuccess) refreshed++ else errors++
+                if (autoDownloadNew) {
+                    newEpisodes
+                        .filter { !it.isPlayed && it.audioUrl.isNotBlank() }
+                        .forEach { downloadEpisode(it) }
+                }
             }
         }
 
@@ -248,14 +285,14 @@ class PodcastRepository(
         cleanupOldPlayedDownloads()
 
         RefreshSummary(
-            feedsRefreshed = refreshed,
-            feedErrors = errors,
+            feedsRefreshed = results.count { it.isSuccess },
+            feedErrors = results.count { it.isFailure },
             gPodderSynced = gPodderSynced,
             gPodderError = gPodderError
         )
     }
 
-    suspend fun cleanupOldPlayedDownloads() = withContext(Dispatchers.IO) {
+    suspend fun cleanupOldPlayedDownloads() = withContext(ioDispatcher) {
         val prefs = syncPreferences.getPlaybackPreferences()
         if (!prefs.autoDeletePlayedDownloads) return@withContext
         val cutoffEpochMs = System.currentTimeMillis() - prefs.autoDeletePlayedHours * 3_600_000L
@@ -272,67 +309,79 @@ class PodcastRepository(
     private suspend fun syncWithGPodder(config: GPodderConfig) {
         gPodderClient.login(config)
 
-        // 1. Pull remote subscription changes
+        // 1. Pull remote subscription changes. A local change still waiting to be uploaded
+        //    wins over the remote one for the same feed.
         val subDelta = gPodderClient.getSubscriptionChanges(config, config.lastSubscriptionSyncSec)
+        val pendingByFeed = pendingActionDao.getSubscriptionChanges().associateBy { it.feedUrl }
         val localSubscribed = podcastDao.getSubscribedPodcasts().map { it.feedUrl }.toSet()
 
-        for (remoteAdd in subDelta.add) {
-            if (remoteAdd !in localSubscribed) {
-                runCatching { subscribeToFeed(remoteAdd, queueGPodderChange = false) }
+        subDelta.add
+            .filter { it !in localSubscribed && pendingByFeed[it]?.isAdd != false }
+            .mapConcurrently(FEED_FETCH_CONCURRENCY) { url ->
+                runCatchingCancellable { subscribeToFeed(url, queueGPodderChange = false) }
             }
-        }
-        for (remoteRemove in subDelta.remove) {
-            if (remoteRemove in localSubscribed) {
-                runCatching { unsubscribeFromFeed(remoteRemove, queueGPodderChange = false) }
-            }
-        }
+        subDelta.remove
+            .filter { it in localSubscribed && pendingByFeed[it]?.isAdd != true }
+            .forEach { url -> runCatchingCancellable { unsubscribeFromFeed(url, queueGPodderChange = false) } }
 
-        // 2. Push pending local subscription changes (or initial local library on first sync)
+        // 2. Push pending local subscription changes (or the whole local library on first sync).
         val pendingSubChanges = pendingActionDao.getSubscriptionChanges()
-        val toAdd = mutableListOf<String>()
-        val toRemove = mutableListOf<String>()
+        val toAdd = linkedSetOf<String>()
+        val toRemove = linkedSetOf<String>()
         if (config.lastSubscriptionSyncSec == 0L) {
-            val currentLocal = podcastDao.getSubscribedPodcasts().map { it.feedUrl }
-            toAdd += currentLocal.filterNot { it in subDelta.add }
-        } else {
-            pendingSubChanges.forEach { change ->
-                if (change.isAdd) toAdd += change.feedUrl else toRemove += change.feedUrl
-            }
+            toAdd += podcastDao.getSubscribedPodcasts().map { it.feedUrl }.filterNot { it in subDelta.add }
         }
+        pendingSubChanges.forEach { change ->
+            if (change.isAdd) toAdd += change.feedUrl else toRemove += change.feedUrl
+        }
+        toAdd.removeAll(toRemove)
 
         var latestSubTimestamp = subDelta.timestamp
         if (toAdd.isNotEmpty() || toRemove.isNotEmpty()) {
-            val uploadResp = gPodderClient.uploadSubscriptionChanges(config, toAdd.distinct(), toRemove.distinct())
-            if (uploadResp.timestamp > latestSubTimestamp) {
-                latestSubTimestamp = uploadResp.timestamp
-            }
-            pendingActionDao.clearSubscriptionChanges()
+            val uploadResp = gPodderClient.uploadSubscriptionChanges(config, toAdd.toList(), toRemove.toList())
+            latestSubTimestamp = maxOf(latestSubTimestamp, uploadResp.timestamp)
+            uploadResp.urlRewrites().forEach { (oldUrl, newUrl) -> renameFeed(oldUrl, newUrl) }
+        }
+        pendingSubChanges.maxOfOrNull { it.createdAtEpochMs }?.let {
+            pendingActionDao.deleteSubscriptionChangesUpTo(it)
         }
 
-        // 3. Pull remote episode playback actions
+        // 3. Pull remote episode actions: newest per episode, skipped when a newer local
+        //    action is still pending (it will be pushed in step 4).
         val epResp = gPodderClient.getEpisodeActions(config, config.lastEpisodeSyncSec)
-        for (action in epResp.actions) {
-            val localEp = episodeDao.getEpisodeByAudioUrl(action.episode) ?: continue
+        val pendingByEpisode = pendingActionDao.getAllActions().associateBy { it.episodeAudioUrl }
+        val latestRemote = epResp.actions
+            .filter { it.action.lowercase() in setOf("play", "new") }
+            .groupBy { it.episode }
+            .mapValues { (_, actions) -> actions.maxBy { GPodderTime.parse(it.timestamp) ?: Instant.EPOCH } }
+
+        for ((audioUrl, action) in latestRemote) {
+            val localEp = episodeDao.getEpisodeByAudioUrl(audioUrl) ?: continue
+            val remoteTime = GPodderTime.parse(action.timestamp) ?: Instant.EPOCH
+            val pending = pendingByEpisode[audioUrl]
+            if (pending != null) {
+                val localTime = GPodderTime.parse(pending.timestampIso) ?: Instant.EPOCH
+                if (!remoteTime.isAfter(localTime)) continue
+                pendingActionDao.deleteAction(pending.id) // remote is newer: don't push the stale local one
+            }
             when (action.action.lowercase()) {
                 "play" -> {
                     val posMs = (action.position ?: 0).toLong() * 1000L
                     val totalMs = (action.total ?: 0).toLong() * 1000L
                     val resolvedDuration = if (totalMs > 0) totalMs else localEp.durationMs
-                    val played = resolvedDuration > 0 && posMs >= (resolvedDuration * 0.95).toLong()
+                    val reachedEnd = resolvedDuration > 0 && posMs >= (resolvedDuration * PLAYED_THRESHOLD).toLong()
                     episodeDao.updatePlaybackProgress(
                         guid = localEp.guid,
                         positionMs = posMs,
                         durationMs = resolvedDuration,
-                        isPlayed = played
+                        isPlayed = reachedEnd || localEp.isPlayed
                     )
                 }
-                "new" -> {
-                    episodeDao.setPlayed(localEp.guid, isPlayed = false)
-                }
+                "new" -> episodeDao.setPlayed(localEp.guid, isPlayed = false)
             }
         }
 
-        // 4. Push pending local episode actions
+        // 4. Push pending local episode actions.
         var latestEpTimestamp = epResp.timestamp
         val pendingActions = pendingActionDao.getAllActions()
         if (pendingActions.isNotEmpty()) {
@@ -342,16 +391,15 @@ class PodcastRepository(
                     episode = pending.episodeAudioUrl,
                     device = config.deviceId,
                     action = pending.action,
-                    timestamp = pending.timestampIso,
-                    started = pending.startedSec,
-                    position = pending.positionSec,
-                    total = pending.totalSec
+                    // Rows from older versions used ISO_INSTANT; normalise to the API format.
+                    timestamp = GPodderTime.parse(pending.timestampIso)?.let(GPodderTime::format),
+                    started = pending.startedSec.takeIf { pending.action == "play" },
+                    position = pending.positionSec.takeIf { pending.action == "play" },
+                    total = pending.totalSec.takeIf { pending.action == "play" }
                 )
             }
             val uploadEpResp = gPodderClient.uploadEpisodeActions(config, dtoList)
-            if (uploadEpResp.timestamp > latestEpTimestamp) {
-                latestEpTimestamp = uploadEpResp.timestamp
-            }
+            latestEpTimestamp = maxOf(latestEpTimestamp, uploadEpResp.timestamp)
             pendingActionDao.deleteActionsUpTo(pendingActions.maxOf { it.id })
         }
 
@@ -361,7 +409,32 @@ class PodcastRepository(
         )
     }
 
-    private fun fetchAndParseFeed(feedUrl: String) =
+    /** Applies a server-side URL rewrite (`update_urls`) to the local library. */
+    private suspend fun renameFeed(oldUrl: String, newUrl: String) = database.withTransaction {
+        val oldPodcast = podcastDao.getPodcast(oldUrl) ?: return@withTransaction
+        val existingNew = podcastDao.getPodcast(newUrl)
+        if (existingNew == null) {
+            podcastDao.upsertPodcast(oldPodcast.copy(feedUrl = newUrl))
+            episodeDao.moveEpisodesToFeed(oldUrl, newUrl)
+            podcastDao.deletePodcast(oldUrl)
+        } else {
+            podcastDao.upsertPodcast(existingNew.copy(isSubscribed = existingNew.isSubscribed || oldPodcast.isSubscribed))
+            podcastDao.markUnsubscribed(oldUrl)
+        }
+        pendingActionDao.renameFeedInActions(oldUrl, newUrl)
+    }
+
+    private fun describeGPodderError(err: Throwable): String = when {
+        err is GPodderException && err.isAuthError ->
+            "gPodder rejected your credentials (HTTP ${err.statusCode}). Update them in Settings."
+        err is GPodderException && err.statusCode != null ->
+            "gPodder server error (HTTP ${err.statusCode})"
+        else -> err.message ?: "gPodder sync failed"
+    }
+
+    private suspend fun isGPodderConfigured(): Boolean = syncPreferences.getGPodderConfig().isConfigured
+
+    private fun fetchAndParseFeed(feedUrl: String): ParsedFeed =
         okHttpClient.newCall(
             Request.Builder()
                 .url(feedUrl)
@@ -375,13 +448,15 @@ class PodcastRepository(
             rssFeedParser.parse(feedUrl, body.byteStream())
         }
 
+    /** Must be called inside a transaction. Returns only the episodes that were new. */
     private suspend fun upsertEpisodesPreservingLocalState(episodes: List<EpisodeEntity>): List<EpisodeEntity> {
         if (episodes.isEmpty()) return emptyList()
-        val rowIds = episodeDao.insertIgnore(episodes)
-        val newlyInserted = episodes.filterIndexed { index, _ ->
-            rowIds.getOrNull(index)?.let { it != -1L } == true
-        }
-        for (episode in episodes) {
+        val unique = episodes.distinctBy { it.guid }
+        val rowIds = episodeDao.insertIgnore(unique)
+        val newlyInserted = unique.filterIndexed { index, _ -> rowIds.getOrNull(index)?.let { it != -1L } == true }
+        val newKeys = newlyInserted.mapTo(HashSet()) { it.guid }
+        for (episode in unique) {
+            if (episode.guid in newKeys) continue
             episodeDao.updateMetadata(
                 guid = episode.guid,
                 title = episode.title,
@@ -395,11 +470,11 @@ class PodcastRepository(
         return newlyInserted
     }
 
-    private fun isOnWifi(): Boolean {
+    private fun isOnUnmeteredNetwork(): Boolean {
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
         val network = cm.activeNetwork ?: return false
         val capabilities = cm.getNetworkCapabilities(network) ?: return false
-        return capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+        return capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
     }
 
     private fun normalizeFeedUrl(raw: String): String {
@@ -410,4 +485,28 @@ class PodcastRepository(
             else -> "https://$trimmed"
         }
     }
+
+    companion object {
+        const val PLAYED_THRESHOLD = 0.95
+        const val FEED_FETCH_CONCURRENCY = 6
+
+        /** Up Next includes episodes published up to this long before the subscription date. */
+        val UP_NEXT_BACKFILL_MS: Long = TimeUnit.DAYS.toMillis(30)
+    }
 }
+
+/** Like [runCatching], but never swallows coroutine cancellation. */
+internal suspend fun <T> runCatchingCancellable(block: suspend () -> T): Result<T> =
+    try {
+        Result.success(block())
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Throwable) {
+        Result.failure(e)
+    }
+
+internal suspend fun <T, R> List<T>.mapConcurrently(limit: Int, block: suspend (T) -> R): List<R> =
+    coroutineScope {
+        val semaphore = Semaphore(limit)
+        map { item -> async { semaphore.withPermit { block(item) } } }.awaitAll()
+    }

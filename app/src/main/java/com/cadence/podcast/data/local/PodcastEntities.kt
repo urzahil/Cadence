@@ -45,6 +45,11 @@ data class PodcastEntity(
     ]
 )
 data class EpisodeEntity(
+    /**
+     * Feed-scoped unique key: `"<podcastFeedUrl>::<rss guid or audio url>"`.
+     * RSS guids are only unique within one feed, so they are always namespaced
+     * with the feed URL (see [episodeKey]).
+     */
     @PrimaryKey
     val guid: String,
     val podcastFeedUrl: String,
@@ -63,6 +68,9 @@ data class EpisodeEntity(
     val fileSizeBytes: Long = 0L
 )
 
+/** Builds the feed-scoped episode key stored in [EpisodeEntity.guid]. */
+fun episodeKey(feedUrl: String, rawGuid: String): String = "$feedUrl::$rawGuid"
+
 data class EpisodeWithPodcast(
     @Embedded val episode: EpisodeEntity,
     @Relation(
@@ -78,7 +86,7 @@ data class PendingGPodderActionEntity(
     val id: Long = 0L,
     val podcastFeedUrl: String,
     val episodeAudioUrl: String,
-    val action: String, // "play", "download", "delete", "new"
+    val action: String, // "play" or "new"
     val timestampIso: String,
     val startedSec: Int? = null,
     val positionSec: Int? = null,

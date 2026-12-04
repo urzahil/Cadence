@@ -130,17 +130,14 @@ private val CadenceShapes = Shapes(
     extraLarge = RoundedCornerShape(32.dp)
 )
 
+/** Follows the system light/dark setting; uses wallpaper colours on Android 12+. */
 @Composable
-fun CadenceTheme(
-    darkTheme: Boolean = true,
-    dynamicColor: Boolean = true,
-    content: @Composable () -> Unit
-) {
+fun CadenceTheme(content: @Composable () -> Unit) {
     val context = LocalContext.current
+    val darkTheme = isSystemInDarkTheme()
     val colorScheme = when {
-        dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.S ->
             if (darkTheme) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
-        }
         darkTheme -> ExpressiveDarkColors
         else -> ExpressiveLightColors
     }
