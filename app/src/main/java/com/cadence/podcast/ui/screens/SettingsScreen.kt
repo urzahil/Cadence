@@ -49,6 +49,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -78,6 +79,7 @@ fun SettingsScreen(
     onClearAllDownloads: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
     var serverUrl by remember { mutableStateOf(gPodderConfig.serverUrl) }
     var username by remember { mutableStateOf(gPodderConfig.username) }
     var password by remember { mutableStateOf(gPodderConfig.password) }
@@ -101,7 +103,12 @@ fun SettingsScreen(
         topBar = {
             TopAppBar(
                 windowInsets = WindowInsets(0, 0, 0, 0),
-                title = { Text("Settings") }
+                title = {
+                    Text(
+                        text = "Settings",
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
             )
         }
     ) { innerPadding ->
@@ -341,7 +348,7 @@ fun SettingsScreen(
                             )
                             Text(
                                 text = if (gPodderConfig.isConfigured) {
-                                    "Connected as ${gPodderConfig.username} • Last sync: ${FormatUtils.formatTimestamp(gPodderConfig.lastSyncCompletedEpochMs)}"
+                                    "Connected as ${gPodderConfig.username} • Last sync: ${FormatUtils.formatTimestamp(context, gPodderConfig.lastSyncCompletedEpochMs)}"
                                 } else {
                                     "Connect gpodder.net or any custom gPodder API v2 server"
                                 },
@@ -547,7 +554,7 @@ fun SettingsScreen(
                         )
                     }
                     Text(
-                        text = "Cadence never schedules background OS sync jobs. Feeds and gPodder sync run only when you open the app or manually pull to refresh. Last refresh: ${FormatUtils.formatTimestamp(lastFeedRefreshEpochMs)}.",
+                        text = "Cadence never schedules background OS sync jobs. Feeds and gPodder sync run only when you open the app or manually pull to refresh. Last refresh: ${FormatUtils.formatTimestamp(context, lastFeedRefreshEpochMs)}.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )

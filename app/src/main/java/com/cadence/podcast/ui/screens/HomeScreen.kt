@@ -14,15 +14,15 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Podcasts
-import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.Button
 import androidx.compose.material3.ContainedLoadingIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
@@ -33,6 +33,7 @@ import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.cadence.podcast.data.local.EpisodeEntity
@@ -60,6 +61,7 @@ fun HomeScreen(
     onGoToLibrary: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
     val pullState = rememberPullToRefreshState()
 
     Scaffold(
@@ -70,22 +72,17 @@ fun HomeScreen(
                 windowInsets = WindowInsets(0, 0, 0, 0),
                 title = {
                     Column {
-                        Text("Up Next")
+                        Text(
+                            text = "Up Next",
+                            color = MaterialTheme.colorScheme.primary
+                        )
                         if (lastRefreshEpochMs > 0L) {
                             Text(
-                                text = "Updated ${FormatUtils.formatTimestamp(lastRefreshEpochMs)}",
+                                text = "Updated ${FormatUtils.formatTimestamp(context, lastRefreshEpochMs)}",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
-                    }
-                },
-                actions = {
-                    IconButton(onClick = onRefresh, enabled = !isRefreshing) {
-                        Icon(
-                            imageVector = Icons.Rounded.Refresh,
-                            contentDescription = "Refresh podcasts"
-                        )
                     }
                 }
             )
@@ -148,6 +145,7 @@ fun HomeScreen(
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
+                            .verticalScroll(rememberScrollState())
                             .padding(32.dp),
                         contentAlignment = Alignment.Center
                     ) {

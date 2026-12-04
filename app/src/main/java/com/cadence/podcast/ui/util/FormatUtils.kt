@@ -1,7 +1,7 @@
 package com.cadence.podcast.ui.util
 
-import java.text.SimpleDateFormat
-import java.util.Date
+import android.content.Context
+import android.text.format.DateUtils
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 
@@ -32,7 +32,7 @@ object FormatUtils {
         }
     }
 
-    fun formatDateShort(epochMs: Long): String {
+    fun formatDateShort(context: Context, epochMs: Long): String {
         if (epochMs <= 0L) return ""
         val now = System.currentTimeMillis()
         val diffHours = TimeUnit.MILLISECONDS.toHours(now - epochMs)
@@ -40,13 +40,21 @@ object FormatUtils {
             diffHours < 1 -> "Just now"
             diffHours < 24 -> "${diffHours}h ago"
             diffHours < 48 -> "Yesterday"
-            else -> SimpleDateFormat("MMM d", Locale.getDefault()).format(Date(epochMs))
+            else -> DateUtils.formatDateTime(
+                context,
+                epochMs,
+                DateUtils.FORMAT_SHOW_DATE or DateUtils.FORMAT_ABBREV_MONTH
+            )
         }
     }
 
-    fun formatTimestamp(epochMs: Long): String {
+    fun formatTimestamp(context: Context, epochMs: Long): String {
         if (epochMs <= 0L) return "Never"
-        return SimpleDateFormat("MMM d, h:mm a", Locale.getDefault()).format(Date(epochMs))
+        return DateUtils.formatDateTime(
+            context,
+            epochMs,
+            DateUtils.FORMAT_SHOW_DATE or DateUtils.FORMAT_ABBREV_MONTH or DateUtils.FORMAT_SHOW_TIME
+        )
     }
 
     fun formatFileSize(bytes: Long): String {

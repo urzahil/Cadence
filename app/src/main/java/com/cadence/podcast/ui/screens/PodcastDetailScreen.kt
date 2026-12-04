@@ -96,6 +96,7 @@ fun PodcastDetailScreen(
                         } else {
                             podcast?.title.orEmpty()
                         },
+                        color = MaterialTheme.colorScheme.primary,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
