@@ -59,7 +59,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.SwipeToDismissBox
 import androidx.compose.material3.SwipeToDismissBoxValue
@@ -690,9 +689,6 @@ fun NowPlayingSheet(
                 },
                 // Unknown duration (some streams): seeking would jump to 0:00, so disable it.
                 enabled = canSeek,
-                track = { state ->
-                    SliderDefaults.Track(sliderState = state, enabled = canSeek, drawStopIndicator = null)
-                },
                 modifier = Modifier
                     .fillMaxWidth()
                     .semantics { contentDescription = "Playback position" }
