@@ -8,6 +8,7 @@ import rocks.urzahil.cadence.data.gpodder.GPodderClient
 import rocks.urzahil.cadence.data.gpodder.GPodderTime
 import rocks.urzahil.cadence.data.local.CadenceDatabase
 import rocks.urzahil.cadence.data.local.DownloadState
+import rocks.urzahil.cadence.data.local.EpisodeEntity
 import rocks.urzahil.cadence.data.local.episodeKey
 import rocks.urzahil.cadence.data.local.PodcastEntity
 import rocks.urzahil.cadence.data.opml.OpmlManager
@@ -353,5 +354,45 @@ class PodcastRepositoryTest {
         assertTrue(database.pendingActionDao().getAllActions().isEmpty())
         assertTrue(database.pendingActionDao().getSubscriptionChanges().isEmpty())
         assertFalse(prefs.getGPodderConfig().isConfigured)
+    }
+
+    @Test
+    fun bulkMarkPlayedUpdatesEveryEpisodeAcrossChunksAndQueuesOneActionEach() = runBlocking {
+        prefs.saveGPodderCredentials(url("/"), "user", "secret", "phone-1")
+        val feedUrl = "https://example.com/big.xml"
+        database.podcastDao().upsertPodcast(PodcastEntity(feedUrl = feedUrl, title = "Big"))
+        // More than one SQL_IN_CHUNK_SIZE, so the chunk boundary is exercised.
+        val count = PodcastRepository.SQL_IN_CHUNK_SIZE + 37
+        val episodes = (0 until count).map { i ->
+            EpisodeEntity(
+                guid = episodeKey(feedUrl, "ep-$i"),
+                podcastFeedUrl = feedUrl,
+                title = "Episode $i",
+                audioUrl = "https://cdn.example.com/$i.mp3",
+                // The last episode has no known duration, so no "play" action can be queued for it.
+                durationMs = if (i == count - 1) 0L else 60_000L
+            )
+        }
+        database.episodeDao().insertIgnore(episodes)
+
+        val unplayed = repository.getUnplayedEpisodes(listOf(feedUrl))
+        assertEquals(count, unplayed.size)
+        repository.setEpisodesPlayed(unplayed.map { it.guid }, isPlayed = true)
+
+        assertTrue(repository.getUnplayedEpisodes(feedUrl).isEmpty())
+        val first = database.episodeDao().getEpisode(episodeKey(feedUrl, "ep-0"))!!
+        assertEquals(60_000L, first.positionMs)
+        assertTrue(first.playedAtEpochMs > 0)
+        val actions = database.pendingActionDao().getAllActions()
+        assertEquals(count - 1, actions.size)
+        assertTrue(actions.all { it.action == "play" && it.positionSec == 60 && it.totalSec == 60 })
+
+        // Undo path: marking unplayed replaces each episode's pending action instead of adding one.
+        repository.setEpisodesPlayed(unplayed.map { it.guid }, isPlayed = false)
+
+        assertEquals(count, repository.getUnplayedEpisodes(feedUrl).size)
+        val reverted = database.pendingActionDao().getAllActions()
+        assertEquals(count, reverted.size)
+        assertTrue(reverted.all { it.action == "new" })
     }
 }

@@ -69,6 +69,8 @@ class PodcastRepository(
 
     suspend fun getEpisodeWithPodcast(guid: String): EpisodeWithPodcast? = episodeDao.getEpisodeWithPodcast(guid)
     suspend fun getUnplayedEpisodes(feedUrl: String): List<EpisodeEntity> = episodeDao.getUnplayedEpisodes(feedUrl)
+    suspend fun getUnplayedEpisodes(feedUrls: Collection<String>): List<EpisodeEntity> =
+        feedUrls.distinct().chunked(SQL_IN_CHUNK_SIZE).flatMap { episodeDao.getUnplayedEpisodesForFeeds(it) }
 
     /** Startup housekeeping: fixes download state left behind by process death or a backup restore. */
     suspend fun runStartupMaintenance() = withContext(ioDispatcher) {
@@ -183,31 +185,56 @@ class PodcastRepository(
         }
     }
 
-    suspend fun setEpisodePlayed(guid: String, isPlayed: Boolean) = withContext(ioDispatcher) {
-        val episode = episodeDao.getEpisode(guid) ?: return@withContext
-        episodeDao.setPlayed(guid, isPlayed)
-        if (!isGPodderConfigured()) return@withContext
+    suspend fun setEpisodePlayed(guid: String, isPlayed: Boolean) = setEpisodesPlayed(listOf(guid), isPlayed)
+
+    /**
+     * Marks many episodes played/unplayed in a single transaction, so the change is one
+     * commit and one invalidation of the observed episode lists instead of one per episode.
+     */
+    suspend fun setEpisodesPlayed(guids: Collection<String>, isPlayed: Boolean) = withContext(ioDispatcher) {
+        if (guids.isEmpty()) return@withContext
+        val queueGPodderActions = isGPodderConfigured()
+        val playedAtEpochMs = System.currentTimeMillis()
+        val timestampIso = GPodderTime.format(Instant.now())
+        database.withTransaction {
+            guids.distinct().chunked(SQL_IN_CHUNK_SIZE).forEach { chunk ->
+                val episodes = episodeDao.getEpisodes(chunk)
+                if (episodes.isEmpty()) return@forEach
+                episodeDao.setPlayedForEpisodes(episodes.map { it.guid }, isPlayed, playedAtEpochMs)
+                if (queueGPodderActions) {
+                    pendingActionDao.replaceActionsForEpisodes(
+                        episodes.mapNotNull { playedStateAction(it, isPlayed, timestampIso) }
+                    )
+                }
+            }
+        }
+    }
+
+    private fun playedStateAction(
+        episode: EpisodeEntity,
+        isPlayed: Boolean,
+        timestampIso: String
+    ): PendingGPodderActionEntity? {
         val totalSec = TimeUnit.MILLISECONDS.toSeconds(episode.durationMs).toInt().takeIf { it > 0 }
-        val action = when {
+        return when {
             !isPlayed -> PendingGPodderActionEntity(
                 podcastFeedUrl = episode.podcastFeedUrl,
                 episodeAudioUrl = episode.audioUrl,
                 action = "new", // started/position/total are only defined for "play"
-                timestampIso = GPodderTime.format(Instant.now())
+                timestampIso = timestampIso
             )
             // A completed play can only be expressed when the duration is known.
             totalSec != null -> PendingGPodderActionEntity(
                 podcastFeedUrl = episode.podcastFeedUrl,
                 episodeAudioUrl = episode.audioUrl,
                 action = "play",
-                timestampIso = GPodderTime.format(Instant.now()),
+                timestampIso = timestampIso,
                 startedSec = 0,
                 positionSec = totalSec,
                 totalSec = totalSec
             )
             else -> null
         }
-        action?.let { pendingActionDao.replaceActionForEpisode(it) }
     }
 
     suspend fun testAndSaveGPodderConfig(
@@ -490,6 +517,9 @@ class PodcastRepository(
     companion object {
         const val PLAYED_THRESHOLD = 0.95
         const val FEED_FETCH_CONCURRENCY = 6
+
+        /** Stays well under SQLite's bound-variable limit (999 on older Android versions). */
+        const val SQL_IN_CHUNK_SIZE = 500
 
         /** Up Next includes episodes published up to this long before the subscription date. */
         val UP_NEXT_BACKFILL_MS: Long = TimeUnit.DAYS.toMillis(30)

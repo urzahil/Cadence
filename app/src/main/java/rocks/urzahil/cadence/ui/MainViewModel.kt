@@ -260,7 +260,7 @@ class MainViewModel(
     fun markPodcastsPlayed(feedUrls: List<String>) {
         if (feedUrls.isEmpty()) return
         viewModelScope.launch {
-            val unplayed = feedUrls.flatMap { repository.getUnplayedEpisodes(it) }
+            val unplayed = repository.getUnplayedEpisodes(feedUrls)
             if (unplayed.isEmpty()) {
                 post("No unplayed episodes")
             } else {
@@ -274,15 +274,13 @@ class MainViewModel(
         if (episodes.isEmpty()) return
         val previous = episodes.associate { it.guid to it.isPlayed }
         viewModelScope.launch {
-            episodes.forEach { repository.setEpisodePlayed(it.guid, isPlayed) }
+            repository.setEpisodesPlayed(episodes.map { it.guid }, isPlayed)
             val label = if (isPlayed) "played" else "unplayed"
             val text = if (episodes.size == 1) "Marked as $label" else "Marked ${episodes.size} episodes as $label"
             post(text, actionLabel = "Undo") {
-                viewModelScope.launch {
-                    previous.forEach { (guid, wasPlayed) ->
-                        if (wasPlayed != isPlayed) repository.setEpisodePlayed(guid, wasPlayed)
-                    }
-                }
+                // Only the episodes whose state actually changed need reverting.
+                val changed = previous.filterValues { wasPlayed -> wasPlayed != isPlayed }.keys
+                viewModelScope.launch { repository.setEpisodesPlayed(changed, !isPlayed) }
             }
         }
     }
