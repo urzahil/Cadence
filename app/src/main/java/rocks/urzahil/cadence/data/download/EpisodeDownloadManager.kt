@@ -1,5 +1,6 @@
 package rocks.urzahil.cadence.data.download
 
+import android.media.MediaMetadataRetriever
 import rocks.urzahil.cadence.data.local.DownloadState
 import rocks.urzahil.cadence.data.local.EpisodeDao
 import rocks.urzahil.cadence.data.local.EpisodeEntity
@@ -45,7 +46,9 @@ class EpisodeDownloadManager(
     /** Free space left on the volume holding a directory; replaceable in tests. */
     private val availableBytes: (File) -> Long = { it.usableSpace },
     /** Space a download must leave free, so it can't fill the device. */
-    private val reservedBytes: Long = DEFAULT_RESERVED_BYTES
+    private val reservedBytes: Long = DEFAULT_RESERVED_BYTES,
+    /** Length of a downloaded audio file in ms, 0 when unknown; replaceable in tests. */
+    private val readDurationMs: (File) -> Long = { readAudioDurationMs(it) }
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val activeDownloads = ConcurrentHashMap<String, Job>()
@@ -135,6 +138,12 @@ class EpisodeDownloadManager(
             if (!tempFile.renameTo(targetFile)) {
                 tempFile.copyTo(targetFile, overwrite = true)
                 tempFile.delete()
+            }
+            // Feeds without <itunes:duration> leave the length unknown until the episode is
+            // played; the file now on disk tells it right away (a local read, a few ms).
+            if (episode.durationMs <= 0L) {
+                val measuredMs = runCatching { readDurationMs(targetFile) }.getOrDefault(0L)
+                if (measuredMs > 0L) episodeDao.setDurationIfUnknown(episode.guid, measuredMs)
             }
             currentCoroutineContext().ensureActive()
             episodeDao.updateDownloadState(
@@ -240,6 +249,17 @@ class EpisodeDownloadManager(
 
         /** Stored as the download progress while the total size is unknown. */
         const val INDETERMINATE_PROGRESS = -1f
+
+        /** Reads the length stored in an audio file's metadata; 0 when it has none. */
+        fun readAudioDurationMs(file: File): Long {
+            val retriever = MediaMetadataRetriever()
+            return try {
+                retriever.setDataSource(file.absolutePath)
+                retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+            } finally {
+                runCatching { retriever.release() }
+            }
+        }
 
         /** File extension taken from the last path segment of [audioUrl]; `mp3` when there is none. */
         fun fileExtensionFor(audioUrl: String): String {
