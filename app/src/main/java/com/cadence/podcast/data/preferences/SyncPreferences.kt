@@ -13,6 +13,7 @@ import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import java.util.UUID
 
 private val Context.cadenceDataStore: DataStore<Preferences> by preferencesDataStore(name = "cadence_prefs")
 
@@ -20,30 +21,43 @@ data class GPodderConfig(
     val serverUrl: String = "",
     val username: String = "",
     val password: String = "",
-    val deviceId: String = defaultDeviceId(),
+    val deviceId: String = "",
     val lastSubscriptionSyncSec: Long = 0L,
     val lastEpisodeSyncSec: Long = 0L,
     val lastSyncCompletedEpochMs: Long = 0L
 ) {
     val isConfigured: Boolean
-        get() = serverUrl.isNotBlank() && username.isNotBlank() && password.isNotBlank()
+        get() = serverUrl.isNotBlank() && username.isNotBlank() && password.isNotBlank() && deviceId.isNotBlank()
+
+    val usesCleartext: Boolean
+        get() = serverUrl.trim().startsWith("http://", ignoreCase = true)
 
     companion object {
-        fun defaultDeviceId(): String = "cadence"
+        private val DEVICE_ID_PATTERN = Regex("[A-Za-z0-9._-]+")
+
+        /** A per-install device ID, so two phones don't show up as the same gPodder device. */
+        fun generateDeviceId(): String = "cadence-" + UUID.randomUUID().toString().take(8)
+
+        /** gPodder device IDs may only contain letters, digits, dots, dashes and underscores. */
+        fun isValidDeviceId(deviceId: String): Boolean = DEVICE_ID_PATTERN.matches(deviceId)
     }
 }
 
 data class PlaybackPreferences(
-    val defaultSpeed: Float = 1.0f,
+    val playbackSpeed: Float = 1.0f,
     val skipBackwardSec: Int = 30,
     val skipForwardSec: Int = 10,
     val autoDownloadNewEpisodes: Boolean = false,
-    val autoDownloadWifiOnly: Boolean = true,
+    val autoDownloadUnmeteredOnly: Boolean = true,
     val autoDeletePlayedDownloads: Boolean = false,
     val autoDeletePlayedHours: Int = 24
 )
 
-class SyncPreferences(private val context: Context) {
+class SyncPreferences(
+    private val dataStore: DataStore<Preferences>,
+    private val credentialCipher: CredentialCipher
+) {
+    constructor(context: Context) : this(context.cadenceDataStore, KeystoreCredentialCipher())
 
     private object Keys {
         val GPODDER_SERVER_URL = stringPreferencesKey("gpodder_server_url")
@@ -63,29 +77,29 @@ class SyncPreferences(private val context: Context) {
         val AUTO_DELETE_PLAYED_HOURS = intPreferencesKey("auto_delete_played_hours")
     }
 
-    val gPodderConfig: Flow<GPodderConfig> = context.cadenceDataStore.data.map { prefs ->
+    val gPodderConfig: Flow<GPodderConfig> = dataStore.data.map { prefs ->
         GPodderConfig(
             serverUrl = prefs[Keys.GPODDER_SERVER_URL].orEmpty(),
             username = prefs[Keys.GPODDER_USERNAME].orEmpty(),
-            password = prefs[Keys.GPODDER_PASSWORD].orEmpty(),
-            deviceId = prefs[Keys.GPODDER_DEVICE_ID].orEmpty().ifBlank { GPodderConfig.defaultDeviceId() },
+            password = prefs[Keys.GPODDER_PASSWORD]?.let { credentialCipher.decrypt(it) }.orEmpty(),
+            deviceId = prefs[Keys.GPODDER_DEVICE_ID].orEmpty(),
             lastSubscriptionSyncSec = prefs[Keys.GPODDER_LAST_SUB_SYNC] ?: 0L,
             lastEpisodeSyncSec = prefs[Keys.GPODDER_LAST_EP_SYNC] ?: 0L,
             lastSyncCompletedEpochMs = prefs[Keys.GPODDER_LAST_SYNC_EPOCH] ?: 0L
         )
     }
 
-    val lastFeedRefreshEpochMs: Flow<Long> = context.cadenceDataStore.data.map { prefs ->
+    val lastFeedRefreshEpochMs: Flow<Long> = dataStore.data.map { prefs ->
         prefs[Keys.LAST_FEED_REFRESH_EPOCH] ?: 0L
     }
 
-    val playbackPreferences: Flow<PlaybackPreferences> = context.cadenceDataStore.data.map { prefs ->
+    val playbackPreferences: Flow<PlaybackPreferences> = dataStore.data.map { prefs ->
         PlaybackPreferences(
-            defaultSpeed = prefs[Keys.PLAYBACK_SPEED] ?: 1.0f,
+            playbackSpeed = prefs[Keys.PLAYBACK_SPEED] ?: 1.0f,
             skipBackwardSec = prefs[Keys.SKIP_BACKWARD_SEC] ?: 30,
             skipForwardSec = prefs[Keys.SKIP_FORWARD_SEC] ?: 10,
             autoDownloadNewEpisodes = prefs[Keys.AUTO_DOWNLOAD_NEW_EPISODES] ?: false,
-            autoDownloadWifiOnly = prefs[Keys.AUTO_DOWNLOAD_WIFI_ONLY] ?: true,
+            autoDownloadUnmeteredOnly = prefs[Keys.AUTO_DOWNLOAD_WIFI_ONLY] ?: true,
             autoDeletePlayedDownloads = prefs[Keys.AUTO_DELETE_PLAYED_DOWNLOADS] ?: false,
             autoDeletePlayedHours = prefs[Keys.AUTO_DELETE_PLAYED_HOURS] ?: 24
         )
@@ -95,17 +109,32 @@ class SyncPreferences(private val context: Context) {
 
     suspend fun getPlaybackPreferences(): PlaybackPreferences = playbackPreferences.first()
 
+    /**
+     * Saves credentials. When the server, account or device changes, the sync cursors are
+     * reset so the next sync starts from scratch against the new account/device.
+     */
     suspend fun saveGPodderCredentials(
         serverUrl: String,
         username: String,
         password: String,
         deviceId: String
     ) {
-        context.cadenceDataStore.edit { prefs ->
-            prefs[Keys.GPODDER_SERVER_URL] = serverUrl.trim().trimEnd('/')
-            prefs[Keys.GPODDER_USERNAME] = username.trim()
-            prefs[Keys.GPODDER_PASSWORD] = password
-            prefs[Keys.GPODDER_DEVICE_ID] = deviceId.trim().ifBlank { GPodderConfig.defaultDeviceId() }
+        val newServer = serverUrl.trim().trimEnd('/')
+        val newUser = username.trim()
+        val newDevice = deviceId.trim().ifBlank { GPodderConfig.generateDeviceId() }
+        dataStore.edit { prefs ->
+            val identityChanged = prefs[Keys.GPODDER_SERVER_URL] != newServer ||
+                prefs[Keys.GPODDER_USERNAME] != newUser ||
+                prefs[Keys.GPODDER_DEVICE_ID] != newDevice
+            prefs[Keys.GPODDER_SERVER_URL] = newServer
+            prefs[Keys.GPODDER_USERNAME] = newUser
+            prefs[Keys.GPODDER_PASSWORD] = credentialCipher.encrypt(password)
+            prefs[Keys.GPODDER_DEVICE_ID] = newDevice
+            if (identityChanged) {
+                prefs.remove(Keys.GPODDER_LAST_SUB_SYNC)
+                prefs.remove(Keys.GPODDER_LAST_EP_SYNC)
+                prefs.remove(Keys.GPODDER_LAST_SYNC_EPOCH)
+            }
         }
     }
 
@@ -114,7 +143,7 @@ class SyncPreferences(private val context: Context) {
         episodeSyncSec: Long? = null,
         completedEpochMs: Long = System.currentTimeMillis()
     ) {
-        context.cadenceDataStore.edit { prefs ->
+        dataStore.edit { prefs ->
             if (subscriptionSyncSec != null) prefs[Keys.GPODDER_LAST_SUB_SYNC] = subscriptionSyncSec
             if (episodeSyncSec != null) prefs[Keys.GPODDER_LAST_EP_SYNC] = episodeSyncSec
             prefs[Keys.GPODDER_LAST_SYNC_EPOCH] = completedEpochMs
@@ -122,7 +151,7 @@ class SyncPreferences(private val context: Context) {
     }
 
     suspend fun clearGPodderCredentials() {
-        context.cadenceDataStore.edit { prefs ->
+        dataStore.edit { prefs ->
             prefs.remove(Keys.GPODDER_SERVER_URL)
             prefs.remove(Keys.GPODDER_USERNAME)
             prefs.remove(Keys.GPODDER_PASSWORD)
@@ -133,50 +162,57 @@ class SyncPreferences(private val context: Context) {
     }
 
     suspend fun updateLastFeedRefresh(epochMs: Long = System.currentTimeMillis()) {
-        context.cadenceDataStore.edit { prefs ->
+        dataStore.edit { prefs ->
             prefs[Keys.LAST_FEED_REFRESH_EPOCH] = epochMs
         }
     }
 
     suspend fun setPlaybackSpeed(speed: Float) {
-        context.cadenceDataStore.edit { prefs ->
-            prefs[Keys.PLAYBACK_SPEED] = speed.coerceIn(0.5f, 3.0f)
+        dataStore.edit { prefs ->
+            prefs[Keys.PLAYBACK_SPEED] = speed.coerceIn(MIN_SPEED, MAX_SPEED)
         }
     }
 
     suspend fun setSkipBackwardSec(seconds: Int) {
-        context.cadenceDataStore.edit { prefs ->
-            prefs[Keys.SKIP_BACKWARD_SEC] = seconds.coerceIn(5, 120)
+        dataStore.edit { prefs ->
+            prefs[Keys.SKIP_BACKWARD_SEC] = seconds.coerceIn(MIN_SKIP_SEC, MAX_SKIP_SEC)
         }
     }
 
     suspend fun setSkipForwardSec(seconds: Int) {
-        context.cadenceDataStore.edit { prefs ->
-            prefs[Keys.SKIP_FORWARD_SEC] = seconds.coerceIn(5, 120)
+        dataStore.edit { prefs ->
+            prefs[Keys.SKIP_FORWARD_SEC] = seconds.coerceIn(MIN_SKIP_SEC, MAX_SKIP_SEC)
         }
     }
 
     suspend fun setAutoDownloadNewEpisodes(enabled: Boolean) {
-        context.cadenceDataStore.edit { prefs ->
+        dataStore.edit { prefs ->
             prefs[Keys.AUTO_DOWNLOAD_NEW_EPISODES] = enabled
         }
     }
 
-    suspend fun setAutoDownloadWifiOnly(enabled: Boolean) {
-        context.cadenceDataStore.edit { prefs ->
+    suspend fun setAutoDownloadUnmeteredOnly(enabled: Boolean) {
+        dataStore.edit { prefs ->
             prefs[Keys.AUTO_DOWNLOAD_WIFI_ONLY] = enabled
         }
     }
 
     suspend fun setAutoDeletePlayedDownloads(enabled: Boolean) {
-        context.cadenceDataStore.edit { prefs ->
+        dataStore.edit { prefs ->
             prefs[Keys.AUTO_DELETE_PLAYED_DOWNLOADS] = enabled
         }
     }
 
     suspend fun setAutoDeletePlayedHours(hours: Int) {
-        context.cadenceDataStore.edit { prefs ->
+        dataStore.edit { prefs ->
             prefs[Keys.AUTO_DELETE_PLAYED_HOURS] = hours.coerceIn(1, 720)
         }
+    }
+
+    companion object {
+        const val MIN_SPEED = 0.5f
+        const val MAX_SPEED = 3.0f
+        const val MIN_SKIP_SEC = 5
+        const val MAX_SKIP_SEC = 120
     }
 }

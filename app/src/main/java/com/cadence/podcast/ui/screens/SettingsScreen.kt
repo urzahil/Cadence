@@ -7,7 +7,6 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -46,15 +45,22 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.cadence.podcast.data.preferences.GPodderConfig
 import com.cadence.podcast.data.preferences.PlaybackPreferences
+import com.cadence.podcast.data.preferences.SyncPreferences
+import com.cadence.podcast.ui.components.ConfirmDialog
 import com.cadence.podcast.ui.util.FormatUtils
 
 @Composable
@@ -68,7 +74,7 @@ fun SettingsScreen(
     onSetSkipBackward: (Int) -> Unit,
     onSetSkipForward: (Int) -> Unit,
     onSetAutoDownloadNewEpisodes: (Boolean) -> Unit,
-    onSetAutoDownloadWifiOnly: (Boolean) -> Unit,
+    onSetAutoDownloadUnmeteredOnly: (Boolean) -> Unit,
     onSetAutoDeletePlayedDownloads: (Boolean) -> Unit,
     onSetAutoDeletePlayedHours: (Int) -> Unit,
     onConnectGPodder: (serverUrl: String, username: String, password: String, deviceId: String) -> Unit,
@@ -80,22 +86,24 @@ fun SettingsScreen(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
-    var serverUrl by remember { mutableStateOf(gPodderConfig.serverUrl) }
-    var username by remember { mutableStateOf(gPodderConfig.username) }
+    var serverUrl by rememberSaveable { mutableStateOf(gPodderConfig.serverUrl) }
+    var username by rememberSaveable { mutableStateOf(gPodderConfig.username) }
     var password by remember { mutableStateOf(gPodderConfig.password) }
-    var deviceId by remember { mutableStateOf(gPodderConfig.deviceId) }
+    var deviceId by rememberSaveable { mutableStateOf(gPodderConfig.deviceId) }
+    var confirmClearDownloads by remember { mutableStateOf(false) }
+    // Suggested once per screen; stored config always wins.
+    val suggestedDeviceId = rememberSaveable { GPodderConfig.generateDeviceId() }
 
-    LaunchedEffect(gPodderConfig) {
-        if (gPodderConfig.serverUrl.isNotBlank() && serverUrl.isBlank()) {
-            serverUrl = gPodderConfig.serverUrl
-        }
-        if (gPodderConfig.username.isNotBlank() && username.isBlank()) {
-            username = gPodderConfig.username
-        }
-        if (gPodderConfig.deviceId.isNotBlank()) {
-            deviceId = gPodderConfig.deviceId
-        }
+    // Fill fields from stored config only while they are still empty, so a later config
+    // update (e.g. sync timestamps after a sync) never overwrites what the user is typing.
+    LaunchedEffect(gPodderConfig.serverUrl, gPodderConfig.username, gPodderConfig.password, gPodderConfig.deviceId) {
+        if (serverUrl.isBlank()) serverUrl = gPodderConfig.serverUrl
+        if (username.isBlank()) username = gPodderConfig.username
+        if (password.isBlank()) password = gPodderConfig.password
+        if (deviceId.isBlank()) deviceId = gPodderConfig.deviceId.ifBlank { suggestedDeviceId }
     }
+    val deviceIdValid = deviceId.isBlank() || GPodderConfig.isValidDeviceId(deviceId.trim())
+    val serverIsCleartext = serverUrl.trim().startsWith("http://", ignoreCase = true)
 
     Scaffold(
         modifier = modifier,
@@ -118,7 +126,7 @@ fun SettingsScreen(
                 .padding(innerPadding)
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 16.dp)
-                .padding(top = 8.dp, bottom = 120.dp),
+                .padding(top = 8.dp, bottom = 16.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
             // Playback Skip Intervals Card
@@ -155,15 +163,15 @@ fun SettingsScreen(
                     SkipIntervalRow(
                         label = "Skip backward",
                         seconds = playbackPreferences.skipBackwardSec,
-                        onDecrement = { onSetSkipBackward((playbackPreferences.skipBackwardSec - 5).coerceAtLeast(5)) },
-                        onIncrement = { onSetSkipBackward((playbackPreferences.skipBackwardSec + 5).coerceAtMost(120)) }
+                        onDecrement = { onSetSkipBackward((playbackPreferences.skipBackwardSec - 5).coerceAtLeast(SyncPreferences.MIN_SKIP_SEC)) },
+                        onIncrement = { onSetSkipBackward((playbackPreferences.skipBackwardSec + 5).coerceAtMost(SyncPreferences.MAX_SKIP_SEC)) }
                     )
 
                     SkipIntervalRow(
                         label = "Skip forward",
                         seconds = playbackPreferences.skipForwardSec,
-                        onDecrement = { onSetSkipForward((playbackPreferences.skipForwardSec - 5).coerceAtLeast(5)) },
-                        onIncrement = { onSetSkipForward((playbackPreferences.skipForwardSec + 5).coerceAtMost(120)) }
+                        onDecrement = { onSetSkipForward((playbackPreferences.skipForwardSec - 5).coerceAtLeast(SyncPreferences.MIN_SKIP_SEC)) },
+                        onIncrement = { onSetSkipForward((playbackPreferences.skipForwardSec + 5).coerceAtMost(SyncPreferences.MAX_SKIP_SEC)) }
                     )
                 }
             }
@@ -231,18 +239,18 @@ fun SettingsScreen(
                         ) {
                             Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
                                 Text(
-                                    text = "Wi-Fi only",
+                                    text = "Unmetered networks only",
                                     style = MaterialTheme.typography.titleSmall
                                 )
                                 Text(
-                                    text = "Only auto-download when connected to Wi-Fi",
+                                    text = "Only auto-download on Wi-Fi or other networks that aren't metered",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
                             Switch(
-                                checked = playbackPreferences.autoDownloadWifiOnly,
-                                onCheckedChange = onSetAutoDownloadWifiOnly
+                                checked = playbackPreferences.autoDownloadUnmeteredOnly,
+                                onCheckedChange = onSetAutoDownloadUnmeteredOnly
                             )
                         }
                     }
@@ -365,6 +373,13 @@ fun SettingsScreen(
                         placeholder = { Text("https://gpodder.net or https://pods.yourdomain.tld") },
                         singleLine = true,
                         enabled = !isBusy,
+                        isError = serverIsCleartext,
+                        supportingText = if (serverIsCleartext) {
+                            { Text("Unencrypted http:// — your password is sent in plain text. Use https:// if your server supports it.") }
+                        } else {
+                            null
+                        },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
                         modifier = Modifier.fillMaxWidth()
                     )
 
@@ -382,6 +397,7 @@ fun SettingsScreen(
                         onValueChange = { password = it },
                         label = { Text("Password") },
                         visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
                         singleLine = true,
                         enabled = !isBusy,
                         modifier = Modifier.fillMaxWidth()
@@ -391,6 +407,16 @@ fun SettingsScreen(
                         value = deviceId,
                         onValueChange = { deviceId = it },
                         label = { Text("Device ID") },
+                        isError = !deviceIdValid,
+                        supportingText = {
+                            Text(
+                                if (deviceIdValid) {
+                                    "Unique name for this phone on your gPodder account"
+                                } else {
+                                    "Use only letters, digits, '.', '-' and '_'"
+                                }
+                            )
+                        },
                         singleLine = true,
                         enabled = !isBusy,
                         modifier = Modifier.fillMaxWidth()
@@ -402,12 +428,15 @@ fun SettingsScreen(
                     ) {
                         Button(
                             onClick = { onConnectGPodder(serverUrl, username, password, deviceId) },
-                            enabled = serverUrl.isNotBlank() && username.isNotBlank() && password.isNotBlank() && !isBusy,
+                            enabled = serverUrl.isNotBlank() && username.isNotBlank() && password.isNotBlank() &&
+                                deviceIdValid && !isBusy,
                             modifier = Modifier.weight(1f)
                         ) {
                             if (isBusy) {
                                 CircularProgressIndicator(
-                                    modifier = Modifier.size(18.dp),
+                                    modifier = Modifier
+                                        .size(18.dp)
+                                        .semantics { contentDescription = "Connecting" },
                                     strokeWidth = 2.dp
                                 )
                             } else {
@@ -519,7 +548,7 @@ fun SettingsScreen(
                         }
                     }
                     OutlinedButton(
-                        onClick = onClearAllDownloads,
+                        onClick = { confirmClearDownloads = true },
                         enabled = downloadedBytes > 0L,
                         modifier = Modifier.fillMaxWidth()
                     ) {
@@ -562,6 +591,16 @@ fun SettingsScreen(
             }
         }
     }
+
+    if (confirmClearDownloads) {
+        ConfirmDialog(
+            title = "Delete all downloads?",
+            text = "${FormatUtils.formatFileSize(downloadedBytes)} of downloaded episodes will be removed from this device.",
+            confirmLabel = "Delete all",
+            onConfirm = onClearAllDownloads,
+            onDismiss = { confirmClearDownloads = false }
+        )
+    }
 }
 
 @Composable
@@ -586,7 +625,7 @@ private fun SkipIntervalRow(
         ) {
             FilledTonalIconButton(
                 onClick = onDecrement,
-                enabled = seconds > 5,
+                enabled = seconds > SyncPreferences.MIN_SKIP_SEC,
                 modifier = Modifier.size(36.dp)
             ) {
                 Icon(
@@ -603,7 +642,7 @@ private fun SkipIntervalRow(
             )
             FilledTonalIconButton(
                 onClick = onIncrement,
-                enabled = seconds < 120,
+                enabled = seconds < SyncPreferences.MAX_SKIP_SEC,
                 modifier = Modifier.size(36.dp)
             ) {
                 Icon(

@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android 12+ backup rules. Downloaded audio lives in noBackupFilesDir (never backed up);
+     the legacy files/episodes directory is excluded explicitly. The gPodder password is
+     encrypted with a device-bound Keystore key, so a restored copy is unusable by design. -->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="file" path="episodes/" />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="file" path="episodes/" />
+    </device-transfer>
+</data-extraction-rules>

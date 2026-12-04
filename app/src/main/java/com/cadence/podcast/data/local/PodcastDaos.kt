@@ -5,6 +5,7 @@ import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Transaction
+import androidx.room.Upsert
 import kotlinx.coroutines.flow.Flow
 
 @Dao
@@ -21,7 +22,11 @@ interface PodcastDao {
     @Query("SELECT * FROM podcasts WHERE feedUrl = :feedUrl LIMIT 1")
     suspend fun getPodcast(feedUrl: String): PodcastEntity?
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    /**
+     * Insert-or-update. Must NOT be `@Insert(onConflict = REPLACE)`: REPLACE deletes the
+     * existing row first, which cascades to (and wipes) every episode of the podcast.
+     */
+    @Upsert
     suspend fun upsertPodcast(podcast: PodcastEntity)
 
     @Query("UPDATE podcasts SET isSubscribed = 0 WHERE feedUrl = :feedUrl")
@@ -33,17 +38,27 @@ interface PodcastDao {
 
 @Dao
 interface EpisodeDao {
+    /**
+     * Unplayed episodes of subscribed shows, oldest first. Back-catalogue episodes published
+     * more than [backfillMs] before the subscription date are left out unless they were
+     * started or downloaded, so subscribing to a long-running show doesn't flood Up Next.
+     */
     @Transaction
     @Query(
         """
         SELECT episodes.* FROM episodes
         INNER JOIN podcasts ON episodes.podcastFeedUrl = podcasts.feedUrl
         WHERE podcasts.isSubscribed = 1
-        ORDER BY episodes.publishedAtEpochMs DESC
-        LIMIT :limit
+          AND episodes.isPlayed = 0
+          AND (
+            episodes.publishedAtEpochMs >= podcasts.subscribedAtEpochMs - :backfillMs
+            OR episodes.positionMs > 0
+            OR episodes.downloadState = 'DOWNLOADED'
+          )
+        ORDER BY episodes.publishedAtEpochMs ASC
         """
     )
-    fun observeRecentEpisodes(limit: Int = 200): Flow<List<EpisodeWithPodcast>>
+    fun observeUpNext(backfillMs: Long): Flow<List<EpisodeWithPodcast>>
 
     @Transaction
     @Query(
@@ -56,14 +71,8 @@ interface EpisodeDao {
     fun observeEpisodesForPodcast(feedUrl: String): Flow<List<EpisodeWithPodcast>>
 
     @Transaction
-    @Query(
-        """
-        SELECT * FROM episodes
-        WHERE downloadState = 'DOWNLOADED'
-        ORDER BY publishedAtEpochMs DESC
-        """
-    )
-    fun observeDownloadedEpisodes(): Flow<List<EpisodeWithPodcast>>
+    @Query("SELECT * FROM episodes WHERE guid = :guid LIMIT 1")
+    fun observeEpisode(guid: String): Flow<EpisodeWithPodcast?>
 
     @Query("SELECT * FROM episodes WHERE guid = :guid LIMIT 1")
     suspend fun getEpisode(guid: String): EpisodeEntity?
@@ -146,17 +155,48 @@ interface EpisodeDao {
         fileSizeBytes: Long
     )
 
+    @Query("UPDATE episodes SET downloadState = 'NONE', downloadProgress = 0, localFilePath = NULL, fileSizeBytes = 0 WHERE downloadState = 'DOWNLOADING'")
+    suspend fun resetInterruptedDownloads()
+
     @Query("SELECT COALESCE(SUM(fileSizeBytes), 0) FROM episodes WHERE downloadState = 'DOWNLOADED'")
     fun observeDownloadedBytes(): Flow<Long>
 
     @Query("SELECT * FROM episodes WHERE downloadState = 'DOWNLOADED'")
     suspend fun getDownloadedEpisodes(): List<EpisodeEntity>
+
+    @Query("SELECT * FROM episodes WHERE podcastFeedUrl = :feedUrl AND downloadState IN ('DOWNLOADING', 'DOWNLOADED')")
+    suspend fun getEpisodesWithDownloads(feedUrl: String): List<EpisodeEntity>
+
+    /** Moves episodes to a renamed feed URL, rewriting their feed-scoped keys too. */
+    @Query(
+        """
+        UPDATE episodes
+        SET podcastFeedUrl = :newFeedUrl,
+            guid = CASE
+                WHEN substr(guid, 1, length(:oldFeedUrl) + 2) = :oldFeedUrl || '::'
+                THEN :newFeedUrl || substr(guid, length(:oldFeedUrl) + 1)
+                ELSE guid
+            END
+        WHERE podcastFeedUrl = :oldFeedUrl
+        """
+    )
+    suspend fun moveEpisodesToFeed(oldFeedUrl: String, newFeedUrl: String)
 }
 
 @Dao
 interface PendingActionDao {
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Insert
     suspend fun insertAction(action: PendingGPodderActionEntity)
+
+    @Query("DELETE FROM pending_gpodder_actions WHERE episodeAudioUrl = :episodeAudioUrl")
+    suspend fun deleteActionsForEpisode(episodeAudioUrl: String)
+
+    /** Keeps only the latest pending action per episode so the table stays bounded. */
+    @Transaction
+    suspend fun replaceActionForEpisode(action: PendingGPodderActionEntity) {
+        deleteActionsForEpisode(action.episodeAudioUrl)
+        insertAction(action)
+    }
 
     @Query("SELECT * FROM pending_gpodder_actions ORDER BY id ASC")
     suspend fun getAllActions(): List<PendingGPodderActionEntity>
@@ -164,11 +204,24 @@ interface PendingActionDao {
     @Query("DELETE FROM pending_gpodder_actions WHERE id <= :maxId")
     suspend fun deleteActionsUpTo(maxId: Long)
 
+    @Query("DELETE FROM pending_gpodder_actions WHERE id = :id")
+    suspend fun deleteAction(id: Long)
+
+    @Query("UPDATE pending_gpodder_actions SET podcastFeedUrl = :newFeedUrl WHERE podcastFeedUrl = :oldFeedUrl")
+    suspend fun renameFeedInActions(oldFeedUrl: String, newFeedUrl: String)
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertSubscriptionChange(change: PendingSubscriptionChangeEntity)
 
     @Query("SELECT * FROM pending_subscription_changes")
     suspend fun getSubscriptionChanges(): List<PendingSubscriptionChangeEntity>
+
+    /** Deletes only changes recorded up to [createdAtEpochMs], keeping ones queued mid-upload. */
+    @Query("DELETE FROM pending_subscription_changes WHERE createdAtEpochMs <= :createdAtEpochMs")
+    suspend fun deleteSubscriptionChangesUpTo(createdAtEpochMs: Long)
+
+    @Query("DELETE FROM pending_gpodder_actions")
+    suspend fun clearActions()
 
     @Query("DELETE FROM pending_subscription_changes")
     suspend fun clearSubscriptionChanges()

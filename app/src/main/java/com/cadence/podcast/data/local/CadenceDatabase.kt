@@ -25,8 +25,8 @@ class CadenceTypeConverters {
         PendingGPodderActionEntity::class,
         PendingSubscriptionChangeEntity::class
     ],
-    version = 2,
-    exportSchema = false
+    version = 3,
+    exportSchema = true
 )
 @TypeConverters(CadenceTypeConverters::class)
 abstract class CadenceDatabase : RoomDatabase() {
@@ -35,18 +35,39 @@ abstract class CadenceDatabase : RoomDatabase() {
     abstract fun pendingActionDao(): PendingActionDao
 
     companion object {
+        const val DATABASE_NAME = "cadence.db"
+
         private val MIGRATION_1_2 = object : Migration(1, 2) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL("ALTER TABLE episodes ADD COLUMN playedAtEpochMs INTEGER NOT NULL DEFAULT 0")
             }
         }
 
-        fun create(context: Context): CadenceDatabase =
+        /**
+         * Episode keys become feed-scoped (`<feedUrl>::<guid>`) so identical RSS guids from
+         * different shows no longer collide. Keys that already carry the prefix (the old
+         * audio-URL fallback) are left untouched. Schema is otherwise unchanged.
+         */
+        private val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    UPDATE episodes
+                    SET guid = podcastFeedUrl || '::' || guid
+                    WHERE substr(guid, 1, length(podcastFeedUrl) + 2) != podcastFeedUrl || '::'
+                    """.trimIndent()
+                )
+            }
+        }
+
+        val ALL_MIGRATIONS: Array<Migration> = arrayOf(MIGRATION_1_2, MIGRATION_2_3)
+
+        fun create(context: Context, name: String = DATABASE_NAME): CadenceDatabase =
             Room.databaseBuilder(
                 context.applicationContext,
                 CadenceDatabase::class.java,
-                "cadence.db"
-            ).addMigrations(MIGRATION_1_2)
+                name
+            ).addMigrations(*ALL_MIGRATIONS)
                 .build()
     }
 }

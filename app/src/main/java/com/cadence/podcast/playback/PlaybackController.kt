@@ -10,29 +10,41 @@ import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import com.cadence.podcast.data.local.DownloadState
 import com.cadence.podcast.data.local.EpisodeWithPodcast
+import com.cadence.podcast.data.preferences.SyncPreferences
 import com.cadence.podcast.data.repository.PodcastRepository
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.guava.await
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.File
+import kotlin.math.abs
 
+/** Everything about playback except the position, which changes every tick (see [PlaybackPosition]). */
 data class PlaybackUiState(
+    /** Kept live from the database, so download/played state shown in the player is current. */
     val currentEpisode: EpisodeWithPodcast? = null,
     val isPlaying: Boolean = false,
     val isBuffering: Boolean = false,
-    val positionMs: Long = 0L,
-    val durationMs: Long = 0L,
     val playbackSpeed: Float = 1.0f,
     val isOfflinePlayback: Boolean = false
+)
+
+data class PlaybackPosition(
+    val positionMs: Long = 0L,
+    val durationMs: Long = 0L
 ) {
     val progress: Float
         get() = if (durationMs > 0L) (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f) else 0f
@@ -43,103 +55,142 @@ class PlaybackController(
     private val repository: PodcastRepository
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var controllerDeferred: Deferred<MediaController>? = null
     private var mediaController: MediaController? = null
     private var tickerJob: Job? = null
 
     private val _state = MutableStateFlow(PlaybackUiState())
     val state: StateFlow<PlaybackUiState> = _state.asStateFlow()
 
+    private val _position = MutableStateFlow(PlaybackPosition())
+    val position: StateFlow<PlaybackPosition> = _position.asStateFlow()
+
+    private val currentGuid = MutableStateFlow<String?>(null)
+
     private var lastSavedPositionMs = 0L
+
+    /** Position where the current listening session started (gPodder `started`). */
+    private var sessionStartMs = 0L
 
     private val playerListener = object : Player.Listener {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
             _state.update { it.copy(isPlaying = isPlaying) }
             if (isPlaying) {
+                sessionStartMs = mediaController?.currentPosition?.coerceAtLeast(0L) ?: sessionStartMs
                 startPositionTicker()
             } else {
                 stopPositionTicker()
-                persistProgress(queueGPodderAction = true)
+                persistCurrent(queueGPodderAction = true)
             }
         }
 
         override fun onPlaybackStateChanged(playbackState: Int) {
-            val buffering = playbackState == Player.STATE_BUFFERING
-            val controller = mediaController
-            val duration = controller?.duration?.takeIf { it > 0L } ?: _state.value.durationMs
-            _state.update { it.copy(isBuffering = buffering, durationMs = duration) }
+            val duration = mediaController?.duration?.takeIf { it > 0L } ?: _position.value.durationMs
+            _state.update { it.copy(isBuffering = playbackState == Player.STATE_BUFFERING) }
+            _position.update { it.copy(durationMs = duration) }
             if (playbackState == Player.STATE_ENDED) {
-                persistProgress(queueGPodderAction = true)
+                persistCurrent(queueGPodderAction = true, force = true)
             }
         }
     }
 
-    fun connect() {
-        if (mediaController != null) return
+    init {
+        observeCurrentEpisode()
         scope.launch {
-            runCatching {
-                val sessionToken = SessionToken(
-                    context,
-                    ComponentName(context, PlaybackService::class.java)
-                )
-                val controller = MediaController.Builder(context, sessionToken)
-                    .buildAsync()
-                    .await()
-                mediaController = controller
-                controller.addListener(playerListener)
-                syncFromController(controller)
+            val savedSpeed = repository.syncPreferences.getPlaybackPreferences().playbackSpeed
+            if (_state.value.currentEpisode == null) {
+                _state.update { it.copy(playbackSpeed = savedSpeed) }
             }
         }
     }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private fun observeCurrentEpisode() {
+        scope.launch {
+            currentGuid
+                .flatMapLatest { guid -> guid?.let { repository.observeEpisode(it) } ?: flowOf(null) }
+                .collect { live ->
+                    if (live != null && live.episode.guid == currentGuid.value) {
+                        _state.update { it.copy(currentEpisode = live) }
+                    }
+                }
+        }
+    }
+
+    /** Starts connecting to the playback service; safe to call repeatedly. */
+    fun connect() {
+        controllerAsync()
+    }
+
+    private fun controllerAsync(): Deferred<MediaController> {
+        controllerDeferred?.let { existing -> if (!existing.isCancelled) return existing }
+        val deferred = scope.async {
+            val sessionToken = SessionToken(context, ComponentName(context, PlaybackService::class.java))
+            val controller = MediaController.Builder(context, sessionToken).buildAsync().await()
+            mediaController = controller
+            controller.addListener(playerListener)
+            syncFromController(controller)
+            controller
+        }
+        controllerDeferred = deferred
+        return deferred
+    }
+
+    /** Waits for the controller instead of guessing with a fixed delay; null if connecting failed. */
+    private suspend fun awaitController(): MediaController? =
+        runCatching { controllerAsync().await() }.getOrNull()
 
     fun playEpisode(item: EpisodeWithPodcast) {
         scope.launch {
-            if (mediaController == null) {
-                connect()
-                delay(150)
-            }
-            val controller = mediaController ?: return@launch
+            val controller = awaitController() ?: return@launch
 
-            val localFile = item.episode.localFilePath?.let { File(it) }
-            val useLocal = item.episode.downloadState == DownloadState.DOWNLOADED &&
-                localFile != null && localFile.exists()
-
-            val mediaUri = if (useLocal) {
-                Uri.fromFile(localFile)
-            } else {
-                Uri.parse(item.episode.audioUrl)
+            // Save the outgoing episode before the player switches items.
+            val previousGuid = currentGuid.value
+            if (previousGuid != null && previousGuid != item.episode.guid && controller.currentMediaItem != null) {
+                persist(
+                    guid = previousGuid,
+                    positionMs = controller.currentPosition.coerceAtLeast(0L),
+                    durationMs = controller.duration.takeIf { it > 0L } ?: _position.value.durationMs,
+                    queueGPodderAction = true
+                )
             }
 
-            val artworkUri = item.episode.artworkUrl.ifBlank { item.podcast.artworkUrl }
+            val fresh = repository.getEpisodeWithPodcast(item.episode.guid) ?: item
+            val episode = fresh.episode
+            val localFile = episode.localFilePath?.let { File(it) }
+            val useLocal = episode.downloadState == DownloadState.DOWNLOADED && localFile?.exists() == true
+            val mediaUri = if (useLocal) Uri.fromFile(localFile) else Uri.parse(episode.audioUrl)
+
+            val artworkUri = episode.artworkUrl.ifBlank { fresh.podcast.artworkUrl }
                 .takeIf { it.isNotBlank() }
                 ?.let { Uri.parse(it) }
 
             val metadata = MediaMetadata.Builder()
-                .setTitle(item.episode.title)
-                .setArtist(item.podcast.title)
-                .setAlbumTitle(item.podcast.title)
-                .apply {
-                    if (artworkUri != null) setArtworkUri(artworkUri)
-                }
+                .setTitle(episode.title)
+                .setArtist(fresh.podcast.title)
+                .setAlbumTitle(fresh.podcast.title)
+                .apply { if (artworkUri != null) setArtworkUri(artworkUri) }
                 .build()
 
             val mediaItem = MediaItem.Builder()
-                .setMediaId(item.episode.guid)
+                .setMediaId(episode.guid)
                 .setUri(mediaUri)
                 .setMediaMetadata(metadata)
                 .build()
 
-            val resumePosition = if (item.episode.isPlayed) 0L else item.episode.positionMs
+            val resumePosition = if (episode.isPlayed) 0L else episode.positionMs
             lastSavedPositionMs = resumePosition
+            sessionStartMs = resumePosition
 
+            currentGuid.value = episode.guid
             _state.update {
                 it.copy(
-                    currentEpisode = item,
-                    positionMs = resumePosition,
-                    durationMs = item.episode.durationMs,
+                    currentEpisode = fresh,
                     isOfflinePlayback = useLocal,
                     isBuffering = !useLocal
                 )
             }
+            _position.value = PlaybackPosition(positionMs = resumePosition, durationMs = episode.durationMs)
 
             controller.setMediaItem(mediaItem, resumePosition)
             controller.setPlaybackSpeed(_state.value.playbackSpeed)
@@ -150,27 +201,24 @@ class PlaybackController(
 
     fun togglePlayPause() {
         val controller = mediaController ?: return
-        if (controller.isPlaying) {
-            controller.pause()
-        } else {
-            controller.play()
-        }
+        if (controller.isPlaying) controller.pause() else controller.play()
     }
 
     fun seekTo(positionMs: Long) {
         val controller = mediaController ?: return
         val clamped = positionMs.coerceAtLeast(0L)
         controller.seekTo(clamped)
-        _state.update { it.copy(positionMs = clamped) }
-        persistProgress(queueGPodderAction = true)
+        _position.update { it.copy(positionMs = clamped) }
+        persistCurrent(queueGPodderAction = false, overridePositionMs = clamped)
+        sessionStartMs = clamped
     }
 
-    fun skipBackward(seconds: Int = 30) {
+    fun skipBackward(seconds: Int) {
         val controller = mediaController ?: return
         seekTo((controller.currentPosition - seconds * 1000L).coerceAtLeast(0L))
     }
 
-    fun skipForward(seconds: Int = 10) {
+    fun skipForward(seconds: Int) {
         val controller = mediaController ?: return
         val maxDuration = controller.duration.takeIf { it > 0L } ?: Long.MAX_VALUE
         seekTo((controller.currentPosition + seconds * 1000L).coerceAtMost(maxDuration))
@@ -178,41 +226,43 @@ class PlaybackController(
 
     fun stopAndClear() {
         stopPositionTicker()
-        persistProgress(queueGPodderAction = true)
+        persistCurrent(queueGPodderAction = true)
         mediaController?.let { controller ->
             controller.stop()
             controller.clearMediaItems()
         }
-        _state.value = PlaybackUiState()
+        currentGuid.value = null
+        // Keep the user's chosen speed across episodes.
+        _state.value = PlaybackUiState(playbackSpeed = _state.value.playbackSpeed)
+        _position.value = PlaybackPosition()
     }
 
     fun setPlaybackSpeed(speed: Float) {
-        val clamped = speed.coerceIn(0.5f, 3.0f)
+        val clamped = speed.coerceIn(SyncPreferences.MIN_SPEED, SyncPreferences.MAX_SPEED)
         mediaController?.setPlaybackSpeed(clamped)
         _state.update { it.copy(playbackSpeed = clamped) }
-        scope.launch {
-            repository.syncPreferences.setPlaybackSpeed(clamped)
-        }
+        scope.launch { repository.syncPreferences.setPlaybackSpeed(clamped) }
     }
 
     private suspend fun syncFromController(controller: MediaController) {
         val currentMediaId = controller.currentMediaItem?.mediaId ?: return
         val episodeWithPodcast = repository.getEpisodeWithPodcast(currentMediaId) ?: return
         val duration = controller.duration.takeIf { it > 0L } ?: episodeWithPodcast.episode.durationMs
+        currentGuid.value = currentMediaId
         _state.update {
             it.copy(
                 currentEpisode = episodeWithPodcast,
                 isPlaying = controller.isPlaying,
                 isBuffering = controller.playbackState == Player.STATE_BUFFERING,
-                positionMs = controller.currentPosition.coerceAtLeast(0L),
-                durationMs = duration,
                 playbackSpeed = controller.playbackParameters.speed,
-                isOfflinePlayback = episodeWithPodcast.episode.downloadState == DownloadState.DOWNLOADED
+                isOfflinePlayback = controller.currentMediaItem?.localConfiguration?.uri?.scheme == "file"
             )
         }
-        if (controller.isPlaying) {
-            startPositionTicker()
-        }
+        val position = controller.currentPosition.coerceAtLeast(0L)
+        _position.value = PlaybackPosition(positionMs = position, durationMs = duration)
+        lastSavedPositionMs = position
+        sessionStartMs = position
+        if (controller.isPlaying) startPositionTicker()
     }
 
     private fun startPositionTicker() {
@@ -222,11 +272,10 @@ class PlaybackController(
                 val controller = mediaController
                 if (controller != null) {
                     val pos = controller.currentPosition.coerceAtLeast(0L)
-                    val dur = controller.duration.takeIf { it > 0L } ?: _state.value.durationMs
-                    _state.update { it.copy(positionMs = pos, durationMs = dur) }
-                    if (kotlin.math.abs(pos - lastSavedPositionMs) >= 10_000L) {
-                        lastSavedPositionMs = pos
-                        persistProgress(queueGPodderAction = false)
+                    val dur = controller.duration.takeIf { it > 0L } ?: _position.value.durationMs
+                    _position.value = PlaybackPosition(positionMs = pos, durationMs = dur)
+                    if (abs(pos - lastSavedPositionMs) >= 10_000L) {
+                        persistCurrent(queueGPodderAction = false)
                     }
                 }
                 delay(500L)
@@ -239,15 +288,31 @@ class PlaybackController(
         tickerJob = null
     }
 
-    private fun persistProgress(queueGPodderAction: Boolean) {
-        val current = _state.value.currentEpisode?.episode ?: return
-        val pos = mediaController?.currentPosition?.coerceAtLeast(0L) ?: _state.value.positionMs
-        val dur = mediaController?.duration?.takeIf { it > 0L } ?: _state.value.durationMs
+    /**
+     * Saves progress of the current episode. A gPodder action is only queued when something
+     * was actually listened to (or the episode ended), so item switches don't create noise.
+     */
+    private fun persistCurrent(
+        queueGPodderAction: Boolean,
+        force: Boolean = false,
+        overridePositionMs: Long? = null
+    ) {
+        val guid = currentGuid.value ?: return
+        val pos = overridePositionMs ?: mediaController?.currentPosition?.coerceAtLeast(0L) ?: _position.value.positionMs
+        val dur = mediaController?.duration?.takeIf { it > 0L } ?: _position.value.durationMs
+        val listened = abs(pos - sessionStartMs) >= 1_000L
+        persist(guid, pos, dur, queueGPodderAction && (listened || force))
+    }
+
+    private fun persist(guid: String, positionMs: Long, durationMs: Long, queueGPodderAction: Boolean) {
+        lastSavedPositionMs = positionMs
+        val started = sessionStartMs
         scope.launch {
             repository.recordPlaybackProgress(
-                episode = current,
-                positionMs = pos,
-                durationMs = dur,
+                guid = guid,
+                positionMs = positionMs,
+                durationMs = durationMs,
+                startedMs = started,
                 queueGPodderAction = queueGPodderAction
             )
         }

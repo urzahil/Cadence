@@ -66,4 +66,10 @@ object FormatUtils {
             String.format(Locale.US, "%.1f MB", mb)
         }
     }
+
+    /** `1×`, `1.25×`, `1.5×` … */
+    fun formatSpeed(speed: Float): String {
+        val text = String.format(Locale.US, "%.2f", speed).trimEnd('0').trimEnd('.')
+        return "$text×"
+    }
 }

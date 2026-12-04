@@ -1,5 +1,6 @@
 package com.cadence.podcast.ui
 
+import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
@@ -11,18 +12,18 @@ import com.cadence.podcast.data.preferences.GPodderConfig
 import com.cadence.podcast.data.preferences.PlaybackPreferences
 import com.cadence.podcast.data.repository.PodcastRepository
 import com.cadence.podcast.playback.PlaybackController
+import com.cadence.podcast.playback.PlaybackPosition
 import com.cadence.podcast.playback.PlaybackUiState
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
-import java.io.InputStream
 import java.util.concurrent.atomic.AtomicBoolean
 
 enum class EpisodeFilter(val label: String) {
@@ -30,9 +31,16 @@ enum class EpisodeFilter(val label: String) {
     DOWNLOADED("Downloaded")
 }
 
+/** A snackbar message, optionally with an action such as "Undo". */
+data class UiMessage(
+    val text: String,
+    val actionLabel: String? = null,
+    val onAction: (() -> Unit)? = null
+)
+
 class MainViewModel(
     private val repository: PodcastRepository,
-    val playbackController: PlaybackController
+    private val playbackController: PlaybackController
 ) : ViewModel() {
 
     private val _selectedFilter = MutableStateFlow(EpisodeFilter.ALL)
@@ -44,27 +52,23 @@ class MainViewModel(
     private val _isBusy = MutableStateFlow(false)
     val isBusy: StateFlow<Boolean> = _isBusy.asStateFlow()
 
-    private val _messages = MutableSharedFlow<String>(extraBufferCapacity = 4)
-    val messages = _messages.asSharedFlow()
+    // A channel, not a SharedFlow: messages wait for a collector instead of being dropped.
+    private val _messages = Channel<UiMessage>(Channel.BUFFERED)
+    val messages: Flow<UiMessage> = _messages.receiveAsFlow()
 
     val playbackState: StateFlow<PlaybackUiState> = playbackController.state
+    val playbackPosition: StateFlow<PlaybackPosition> = playbackController.position
 
     val podcasts: StateFlow<List<PodcastEntity>> = repository.observeSubscribedPodcasts()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
-    val allEpisodes: StateFlow<List<EpisodeWithPodcast>> = repository.observeRecentEpisodes()
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
-
-    val filteredEpisodes: StateFlow<List<EpisodeWithPodcast>> = combine(
-        allEpisodes,
+    val upNextEpisodes: StateFlow<List<EpisodeWithPodcast>> = combine(
+        repository.observeUpNext(),
         _selectedFilter
     ) { episodes, filter ->
-        val unplayedOnly = episodes
-            .filter { !it.episode.isPlayed }
-            .sortedBy { it.episode.publishedAtEpochMs }
         when (filter) {
-            EpisodeFilter.ALL -> unplayedOnly
-            EpisodeFilter.DOWNLOADED -> unplayedOnly.filter { it.episode.downloadState == DownloadState.DOWNLOADED }
+            EpisodeFilter.ALL -> episodes
+            EpisodeFilter.DOWNLOADED -> episodes.filter { it.episode.downloadState == DownloadState.DOWNLOADED }
         }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
@@ -82,16 +86,23 @@ class MainViewModel(
 
     init {
         playbackController.connect()
-        triggerStartupRefreshIfNeeded()
+        runStartupTasksOnce()
     }
 
-    /**
-     * Runs once per app process launch. Zero background OS jobs when the app is closed.
-     */
-    private fun triggerStartupRefreshIfNeeded() {
-        if (hasRunStartupRefresh.compareAndSet(false, true)) {
-            refreshAll(isStartup = true)
+    /** Runs once per app process launch. Zero background OS jobs when the app is closed. */
+    private fun runStartupTasksOnce() {
+        if (hasRunStartupTasks.compareAndSet(false, true)) {
+            _isRefreshing.value = true
+            viewModelScope.launch {
+                runCatching { repository.runStartupMaintenance() }
+                _isRefreshing.value = false
+                refreshAll(isStartup = true)
+            }
         }
+    }
+
+    private fun post(text: String, actionLabel: String? = null, onAction: (() -> Unit)? = null) {
+        _messages.trySend(UiMessage(text, actionLabel, onAction))
     }
 
     fun setFilter(filter: EpisodeFilter) {
@@ -99,35 +110,25 @@ class MainViewModel(
     }
 
     fun setSkipBackwardSec(seconds: Int) {
-        viewModelScope.launch {
-            repository.syncPreferences.setSkipBackwardSec(seconds)
-        }
+        viewModelScope.launch { repository.syncPreferences.setSkipBackwardSec(seconds) }
     }
 
     fun setSkipForwardSec(seconds: Int) {
-        viewModelScope.launch {
-            repository.syncPreferences.setSkipForwardSec(seconds)
-        }
+        viewModelScope.launch { repository.syncPreferences.setSkipForwardSec(seconds) }
     }
 
     fun setAutoDownloadNewEpisodes(enabled: Boolean) {
-        viewModelScope.launch {
-            repository.syncPreferences.setAutoDownloadNewEpisodes(enabled)
-        }
+        viewModelScope.launch { repository.syncPreferences.setAutoDownloadNewEpisodes(enabled) }
     }
 
-    fun setAutoDownloadWifiOnly(enabled: Boolean) {
-        viewModelScope.launch {
-            repository.syncPreferences.setAutoDownloadWifiOnly(enabled)
-        }
+    fun setAutoDownloadUnmeteredOnly(enabled: Boolean) {
+        viewModelScope.launch { repository.syncPreferences.setAutoDownloadUnmeteredOnly(enabled) }
     }
 
     fun setAutoDeletePlayedDownloads(enabled: Boolean) {
         viewModelScope.launch {
             repository.syncPreferences.setAutoDeletePlayedDownloads(enabled)
-            if (enabled) {
-                repository.cleanupOldPlayedDownloads()
-            }
+            if (enabled) repository.cleanupOldPlayedDownloads()
         }
     }
 
@@ -143,42 +144,46 @@ class MainViewModel(
     fun observeEpisodesForPodcast(feedUrl: String): Flow<List<EpisodeWithPodcast>> =
         repository.observeEpisodesForPodcast(feedUrl)
 
+    fun observeEpisode(guid: String): Flow<EpisodeWithPodcast?> = repository.observeEpisode(guid)
+
     fun refreshAll(isStartup: Boolean = false) {
+        // Checked and set synchronously so two quick calls can't both start a refresh.
         if (_isRefreshing.value) return
+        _isRefreshing.value = true
         viewModelScope.launch {
-            _isRefreshing.value = true
             runCatching {
                 repository.refreshAll()
             }.onSuccess { summary ->
                 if (!isStartup) {
                     val msg = buildString {
                         if (summary.gPodderSynced) append("gPodder synced • ")
-                        if (summary.gPodderError != null) append("gPodder error: ${summary.gPodderError} • ")
+                        if (summary.gPodderError != null) append("${summary.gPodderError} • ")
                         append("${summary.feedsRefreshed} feed(s) updated")
                         if (summary.feedErrors > 0) append(" (${summary.feedErrors} failed)")
                     }
-                    _messages.tryEmit(msg)
+                    post(msg)
                 } else if (summary.gPodderError != null) {
-                    _messages.tryEmit("Startup sync warning: ${summary.gPodderError}")
+                    post("Startup sync warning: ${summary.gPodderError}")
                 }
             }.onFailure { err ->
-                _messages.tryEmit("Refresh failed: ${err.message ?: "Unknown error"}")
+                post("Refresh failed: ${err.message ?: "Unknown error"}")
             }
             _isRefreshing.value = false
         }
     }
 
-    fun subscribeToFeed(feedUrl: String, onSuccess: () -> Unit = {}) {
+    /** [onResult] receives null on success or an error message to show next to the input. */
+    fun subscribeToFeed(feedUrl: String, onResult: (String?) -> Unit) {
         if (feedUrl.isBlank()) return
         viewModelScope.launch {
             _isBusy.value = true
             runCatching {
                 repository.subscribeToFeed(feedUrl)
             }.onSuccess { podcast ->
-                _messages.tryEmit("Subscribed to ${podcast.title}")
-                onSuccess()
+                post("Subscribed to ${podcast.title}")
+                onResult(null)
             }.onFailure { err ->
-                _messages.tryEmit("Could not add feed: ${err.message ?: "Invalid RSS URL"}")
+                onResult("Could not add feed: ${err.message ?: "Invalid RSS URL"}")
             }
             _isBusy.value = false
         }
@@ -187,20 +192,21 @@ class MainViewModel(
     fun unsubscribeFromFeed(feedUrl: String, onDone: () -> Unit = {}) {
         viewModelScope.launch {
             repository.unsubscribeFromFeed(feedUrl)
-            _messages.tryEmit("Unsubscribed from show")
+            post("Unsubscribed from show")
             onDone()
         }
     }
 
-    fun importOpml(inputStream: InputStream) {
+    fun importOpml(uri: Uri) {
         viewModelScope.launch {
             _isBusy.value = true
             runCatching {
-                repository.importOpml(inputStream)
-            }.onSuccess { count ->
-                _messages.tryEmit("Imported $count podcast(s) from OPML")
+                repository.importOpml(uri)
+            }.onSuccess { result ->
+                val failed = if (result.failed > 0) ", ${result.failed} failed" else ""
+                post("Imported ${result.imported} podcast(s) from OPML$failed")
             }.onFailure { err ->
-                _messages.tryEmit("OPML import failed: ${err.message ?: "Invalid file"}")
+                post("OPML import failed: ${err.message ?: "Invalid file"}")
             }
             _isBusy.value = false
         }
@@ -217,6 +223,13 @@ class MainViewModel(
         }
     }
 
+    fun togglePlayPause() = playbackController.togglePlayPause()
+    fun seekTo(positionMs: Long) = playbackController.seekTo(positionMs)
+    fun skipBackward() = playbackController.skipBackward(playbackPreferences.value.skipBackwardSec)
+    fun skipForward() = playbackController.skipForward(playbackPreferences.value.skipForwardSec)
+    fun stopPlayback() = playbackController.stopAndClear()
+    fun setPlaybackSpeed(speed: Float) = playbackController.setPlaybackSpeed(speed)
+
     fun downloadEpisode(episode: EpisodeEntity) {
         repository.downloadEpisode(episode)
     }
@@ -228,31 +241,36 @@ class MainViewModel(
     fun deleteDownload(episode: EpisodeEntity) {
         viewModelScope.launch {
             repository.deleteDownload(episode)
-            _messages.tryEmit("Deleted local download")
+            post("Deleted local download")
         }
     }
 
     fun clearAllDownloads() {
         viewModelScope.launch {
             repository.clearAllDownloads()
-            _messages.tryEmit("Cleared all downloaded episodes")
+            post("Cleared all downloaded episodes")
         }
     }
 
     fun togglePlayed(episode: EpisodeEntity) {
-        viewModelScope.launch {
-            repository.setEpisodePlayed(episode, !episode.isPlayed)
-        }
+        markEpisodesPlayed(listOf(episode), !episode.isPlayed)
     }
 
+    /** Marks episodes played/unplayed and offers an Undo that restores each one's previous state. */
     fun markEpisodesPlayed(episodes: List<EpisodeEntity>, isPlayed: Boolean) {
         if (episodes.isEmpty()) return
+        val previous = episodes.associate { it.guid to it.isPlayed }
         viewModelScope.launch {
-            episodes.forEach { episode ->
-                repository.setEpisodePlayed(episode, isPlayed)
-            }
+            episodes.forEach { repository.setEpisodePlayed(it.guid, isPlayed) }
             val label = if (isPlayed) "played" else "unplayed"
-            _messages.tryEmit("Marked ${episodes.size} episode(s) as $label")
+            val text = if (episodes.size == 1) "Marked as $label" else "Marked ${episodes.size} episodes as $label"
+            post(text, actionLabel = "Undo") {
+                viewModelScope.launch {
+                    previous.forEach { (guid, wasPlayed) ->
+                        if (wasPlayed != isPlayed) repository.setEpisodePlayed(guid, wasPlayed)
+                    }
+                }
+            }
         }
     }
 
@@ -267,10 +285,10 @@ class MainViewModel(
             runCatching {
                 repository.testAndSaveGPodderConfig(serverUrl, username, password, deviceId)
             }.onSuccess {
-                _messages.tryEmit("Connected to gPodder server! Syncing now...")
+                post("Connected to gPodder server! Syncing now...")
                 refreshAll(isStartup = false)
             }.onFailure { err ->
-                _messages.tryEmit(err.message ?: "Could not connect to gPodder server")
+                post(err.message ?: "Could not connect to gPodder server")
             }
             _isBusy.value = false
         }
@@ -279,12 +297,12 @@ class MainViewModel(
     fun disconnectGPodder() {
         viewModelScope.launch {
             repository.disconnectGPodder()
-            _messages.tryEmit("Disconnected from gPodder")
+            post("Disconnected from gPodder")
         }
     }
 
     companion object {
-        private val hasRunStartupRefresh = AtomicBoolean(false)
+        private val hasRunStartupTasks = AtomicBoolean(false)
 
         fun factory(
             repository: PodcastRepository,

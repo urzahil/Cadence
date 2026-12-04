@@ -18,6 +18,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.DownloadDone
 import androidx.compose.material.icons.rounded.Podcasts
 import androidx.compose.material3.Button
 import androidx.compose.material3.ContainedLoadingIndicator
@@ -31,6 +32,7 @@ import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.State
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -38,6 +40,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.cadence.podcast.data.local.EpisodeEntity
 import com.cadence.podcast.data.local.EpisodeWithPodcast
+import com.cadence.podcast.playback.PlaybackPosition
 import com.cadence.podcast.playback.PlaybackUiState
 import com.cadence.podcast.ui.EpisodeFilter
 import com.cadence.podcast.ui.components.EpisodeCard
@@ -50,8 +53,10 @@ fun HomeScreen(
     isRefreshing: Boolean,
     lastRefreshEpochMs: Long,
     playbackState: PlaybackUiState,
+    playbackPosition: State<PlaybackPosition>,
     onSelectFilter: (EpisodeFilter) -> Unit,
     onRefresh: () -> Unit,
+    onOpenEpisode: (String) -> Unit,
     onPlayEpisode: (EpisodeWithPodcast) -> Unit,
     onDownloadEpisode: (EpisodeEntity) -> Unit,
     onCancelDownload: (String) -> Unit,
@@ -63,6 +68,7 @@ fun HomeScreen(
 ) {
     val context = LocalContext.current
     val pullState = rememberPullToRefreshState()
+    val currentGuid = playbackState.currentEpisode?.episode?.guid
 
     Scaffold(
         modifier = modifier,
@@ -104,25 +110,11 @@ fun HomeScreen(
                 .padding(innerPadding)
         ) {
             Column(modifier = Modifier.fillMaxSize()) {
-                val unplayedEpisodes = episodes.filter { !it.episode.isPlayed }
-                if (unplayedEpisodes.isNotEmpty()) {
-                    val totalRemainingMs = unplayedEpisodes.sumOf { item ->
-                        val isCurrent = playbackState.currentEpisode?.episode?.guid == item.episode.guid
-                        val dur = if (isCurrent && playbackState.durationMs > 0L) playbackState.durationMs else item.episode.durationMs
-                        val pos = if (isCurrent) playbackState.positionMs else item.episode.positionMs
-                        (dur - pos).coerceAtLeast(0L)
-                    }
-                    val countLabel = if (unplayedEpisodes.size == 1) "1 episode" else "${unplayedEpisodes.size} episodes"
-                    val summaryText = if (totalRemainingMs > 0L) {
-                        "$countLabel • ${FormatUtils.formatTotalDuration(totalRemainingMs)}"
-                    } else {
-                        countLabel
-                    }
-                    Text(
-                        text = summaryText,
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 4.dp)
+                if (episodes.isNotEmpty()) {
+                    UpNextSummary(
+                        episodes = episodes,
+                        currentGuid = currentGuid,
+                        playbackPosition = playbackPosition
                     )
                 }
 
@@ -149,8 +141,8 @@ fun HomeScreen(
                             .padding(32.dp),
                         contentAlignment = Alignment.Center
                     ) {
-                        if (isRefreshing) {
-                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        when {
+                            isRefreshing -> Column(horizontalAlignment = Alignment.CenterHorizontally) {
                                 ContainedLoadingIndicator()
                                 Spacer(Modifier.height(14.dp))
                                 Text(
@@ -159,74 +151,101 @@ fun HomeScreen(
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
-                        } else {
-                            Column(
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(12.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Podcasts,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.size(56.dp)
-                                )
-                                Text(
-                                    text = if (selectedFilter == EpisodeFilter.ALL) {
-                                        "No episodes yet"
-                                    } else {
-                                        "No ${selectedFilter.label.lowercase()} episodes"
-                                    },
-                                    style = MaterialTheme.typography.headlineSmall
-                                )
-                                Text(
-                                    text = "Add a podcast RSS feed, import an OPML file, or connect your gPodder server to get started.",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    textAlign = TextAlign.Center
-                                )
-                                if (selectedFilter == EpisodeFilter.ALL) {
+                            selectedFilter == EpisodeFilter.DOWNLOADED -> EmptyState(
+                                icon = { Icon(Icons.Rounded.DownloadDone, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(56.dp)) },
+                                title = "No downloaded episodes",
+                                body = "Episodes you download for offline listening appear here."
+                            )
+                            else -> EmptyState(
+                                icon = { Icon(Icons.Rounded.Podcasts, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(56.dp)) },
+                                title = "You're all caught up",
+                                body = "New episodes from your shows appear here. Add a podcast RSS feed, import an OPML file, or connect your gPodder server to get started.",
+                                action = {
                                     Button(onClick = onGoToLibrary) {
                                         Icon(Icons.Rounded.Add, contentDescription = null)
                                         Spacer(Modifier.size(8.dp))
                                         Text("Add Podcasts")
                                     }
                                 }
-                            }
+                            )
                         }
                     }
                 } else {
                     LazyColumn(
-                        contentPadding = PaddingValues(
-                            start = 16.dp,
-                            end = 16.dp,
-                            top = 4.dp,
-                            bottom = 112.dp
-                        ),
+                        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 16.dp),
                         verticalArrangement = Arrangement.spacedBy(12.dp),
                         modifier = Modifier.fillMaxSize()
                     ) {
-                        items(
-                            items = episodes,
-                            key = { it.episode.guid }
-                        ) { item ->
-                            val isCurrent = playbackState.currentEpisode?.episode?.guid == item.episode.guid
+                        items(items = episodes, key = { it.episode.guid }) { item ->
+                            val isCurrent = currentGuid == item.episode.guid
                             EpisodeCard(
                                 item = item,
                                 isCurrentEpisode = isCurrent,
                                 isPlaying = playbackState.isPlaying,
-                                currentPositionMs = if (isCurrent) playbackState.positionMs else item.episode.positionMs,
-                                currentDurationMs = if (isCurrent) playbackState.durationMs else item.episode.durationMs,
+                                livePosition = if (isCurrent) playbackPosition else null,
+                                onClick = { onOpenEpisode(item.episode.guid) },
                                 onPlayClick = { onPlayEpisode(item) },
                                 onDownloadClick = { onDownloadEpisode(item.episode) },
                                 onCancelDownloadClick = { onCancelDownload(item.episode.guid) },
                                 onDeleteDownloadClick = { onDeleteDownload(item.episode) },
                                 onTogglePlayedClick = { onTogglePlayed(item.episode) },
-                                onOpenPodcastClick = { onOpenPodcast(item.podcast.feedUrl) }
+                                onOpenPodcastClick = { onOpenPodcast(item.podcast.feedUrl) },
+                                modifier = Modifier.animateItem()
                             )
                         }
                     }
                 }
             }
         }
+    }
+}
+
+/** Isolated so position ticks only recompose this line, not the whole list. */
+@Composable
+private fun UpNextSummary(
+    episodes: List<EpisodeWithPodcast>,
+    currentGuid: String?,
+    playbackPosition: State<PlaybackPosition>
+) {
+    val live = playbackPosition.value
+    val totalRemainingMs = episodes.sumOf { item ->
+        val isCurrent = currentGuid == item.episode.guid
+        val dur = if (isCurrent && live.durationMs > 0L) live.durationMs else item.episode.durationMs
+        val pos = if (isCurrent) live.positionMs else item.episode.positionMs
+        (dur - pos).coerceAtLeast(0L)
+    }
+    val countLabel = if (episodes.size == 1) "1 episode" else "${episodes.size} episodes"
+    Text(
+        text = if (totalRemainingMs > 0L) {
+            "$countLabel • ${FormatUtils.formatTotalDuration(totalRemainingMs)}"
+        } else {
+            countLabel
+        },
+        style = MaterialTheme.typography.labelMedium,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 4.dp)
+    )
+}
+
+@Composable
+internal fun EmptyState(
+    icon: @Composable () -> Unit,
+    title: String,
+    body: String,
+    action: (@Composable () -> Unit)? = null
+) {
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        icon()
+        Text(text = title, style = MaterialTheme.typography.headlineSmall, textAlign = TextAlign.Center)
+        Text(
+            text = body,
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.Center
+        )
+        action?.invoke()
     }
 }
