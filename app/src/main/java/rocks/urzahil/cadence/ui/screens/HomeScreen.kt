@@ -33,6 +33,9 @@ import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.State
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -207,20 +210,35 @@ private fun UpNextSummary(
     currentGuid: String?,
     playbackPosition: State<PlaybackPosition>
 ) {
-    val live = playbackPosition.value
-    val totalRemainingMs = episodes.sumOf { item ->
-        val isCurrent = currentGuid == item.episode.guid
-        val dur = if (isCurrent && live.durationMs > 0L) live.durationMs else item.episode.durationMs
-        val pos = if (isCurrent) live.positionMs else item.episode.positionMs
-        (dur - pos).coerceAtLeast(0L)
+    // The list is summed only when it changes; each position tick then costs O(1), and the
+    // text recomposes only when the formatted label changes (about once a minute).
+    val current = remember(episodes, currentGuid) {
+        episodes.firstOrNull { it.episode.guid == currentGuid }?.episode
     }
-    val countLabel = if (episodes.size == 1) "1 episode" else "${episodes.size} episodes"
+    val othersRemainingMs = remember(episodes, currentGuid) {
+        episodes.sumOf { item ->
+            if (item.episode.guid == currentGuid) 0L
+            else (item.episode.durationMs - item.episode.positionMs).coerceAtLeast(0L)
+        }
+    }
+    val label by remember(episodes, current, othersRemainingMs) {
+        derivedStateOf {
+            val currentRemainingMs = current?.let { episode ->
+                val live = playbackPosition.value
+                val dur = if (live.durationMs > 0L) live.durationMs else episode.durationMs
+                (dur - live.positionMs).coerceAtLeast(0L)
+            } ?: 0L
+            val totalRemainingMs = othersRemainingMs + currentRemainingMs
+            val countLabel = if (episodes.size == 1) "1 episode" else "${episodes.size} episodes"
+            if (totalRemainingMs > 0L) {
+                "$countLabel • ${FormatUtils.formatTotalDuration(totalRemainingMs)}"
+            } else {
+                countLabel
+            }
+        }
+    }
     Text(
-        text = if (totalRemainingMs > 0L) {
-            "$countLabel • ${FormatUtils.formatTotalDuration(totalRemainingMs)}"
-        } else {
-            countLabel
-        },
+        text = label,
         style = MaterialTheme.typography.labelMedium,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
         modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 4.dp)

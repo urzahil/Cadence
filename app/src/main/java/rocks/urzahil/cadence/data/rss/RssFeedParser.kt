@@ -148,12 +148,12 @@ class RssFeedParser {
                     item.description = stripHtml(readText(parser))
                 direct && ns == Ns.NONE && name == "enclosure" -> {
                     val url = parser.attr("url")
-                    if (url.isNotBlank() && isPlayableType(parser.attr("type"))) item.audioUrl = url
+                    if (url.isNotBlank() && isPlayableType(parser.attr("type"), url)) item.audioUrl = url
                 }
                 ns == Ns.MEDIA && name == "content" && item.audioUrl.isBlank() -> {
                     val url = parser.attr("url")
                     val type = parser.attr("type")
-                    if (url.isNotBlank() && type.isNotBlank() && isPlayableType(type)) item.audioUrl = url
+                    if (url.isNotBlank() && type.isNotBlank() && isPlayableType(type, url)) item.audioUrl = url
                 }
                 direct && ns == Ns.ITUNES && name == "image" -> {
                     parser.attr("href").takeIf { it.isNotBlank() }?.let { item.artwork = it }
@@ -218,7 +218,7 @@ class RssFeedParser {
                 ns == Ns.ATOM && name == "updated" -> updated = parseDate(readText(parser).trim())
                 ns == Ns.ATOM && name == "link" && parser.attr("rel") == "enclosure" -> {
                     val href = parser.attr("href")
-                    if (href.isNotBlank() && isPlayableType(parser.attr("type"))) item.audioUrl = href
+                    if (href.isNotBlank() && isPlayableType(parser.attr("type"), href)) item.audioUrl = href
                 }
                 ns == Ns.ITUNES && name == "image" ->
                     parser.attr("href").takeIf { it.isNotBlank() }?.let { item.artwork = it }
@@ -236,13 +236,17 @@ class RssFeedParser {
     private enum class Ns { NONE, ITUNES, CONTENT, MEDIA, ATOM, OTHER }
 
     private fun XmlPullParser.namespaceKind(): Ns {
+        // Some feeds declare the well-known namespaces with https://; treat both schemes alike.
         val uri = namespace.orEmpty().lowercase(Locale.US)
+            .removePrefix("http://").removePrefix("https://")
         return when {
             uri.isEmpty() -> Ns.NONE
-            uri.startsWith("http://www.itunes.com/dtds/podcast") -> Ns.ITUNES
-            uri.startsWith("http://purl.org/rss/1.0/modules/content") -> Ns.CONTENT
-            uri.startsWith("http://search.yahoo.com/mrss") -> Ns.MEDIA
-            uri == "http://www.w3.org/2005/atom" -> Ns.ATOM
+            uri.startsWith("www.itunes.com/dtds/podcast") -> Ns.ITUNES
+            uri.startsWith("purl.org/rss/1.0/modules/content") -> Ns.CONTENT
+            uri.startsWith("search.yahoo.com/mrss") -> Ns.MEDIA
+            uri == "www.w3.org/2005/atom" -> Ns.ATOM
+            // RSS 1.0 (RDF) puts its core elements in this namespace; they read like plain RSS.
+            uri == "purl.org/rss/1.0/" || uri == "purl.org/rss/1.0" -> Ns.NONE
             else -> Ns.OTHER
         }
     }
@@ -282,14 +286,24 @@ class RssFeedParser {
         }
     }
 
-    private fun isPlayableType(type: String): Boolean {
-        val t = type.lowercase(Locale.US)
-        return t.isBlank() || t.startsWith("audio") || t.startsWith("video")
+    private fun isPlayableType(type: String, url: String): Boolean {
+        val t = type.lowercase(Locale.US).substringBefore(';').trim()
+        if (t.isBlank() || t.startsWith("audio") || t.startsWith("video")) return true
+        // Some misconfigured hosts send a generic type for ordinary audio files: trust the
+        // file extension then.
+        if (t == "application/octet-stream" || t == "binary/octet-stream") {
+            val ext = url.substringBefore('?').substringBefore('#').substringAfterLast('/')
+                .substringAfterLast('.', missingDelimiterValue = "").lowercase(Locale.US)
+            return ext in AUDIO_EXTENSIONS
+        }
+        return false
     }
 
     // endregion
 
     companion object {
+        private val AUDIO_EXTENSIONS = setOf("mp3", "m4a", "m4b", "aac", "ogg", "oga", "opus", "flac", "wav", "mp4", "m4v")
+
         private val rfc2822Formats = listOf(
             "EEE, dd MMM yyyy HH:mm:ss Z",
             "EEE, d MMM yyyy HH:mm:ss Z",

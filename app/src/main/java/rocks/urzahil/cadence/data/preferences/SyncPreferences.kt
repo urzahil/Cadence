@@ -10,7 +10,10 @@ import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import java.util.UUID
@@ -87,17 +90,30 @@ class SyncPreferences(
         val PODCAST_LIST_LAYOUT = stringPreferencesKey("podcast_list_layout")
     }
 
+    /** Last stored (encrypted) password and its plain text, so unrelated writes don't decrypt again. */
+    @Volatile private var decryptedPassword: Pair<String, String>? = null
+
+    private fun decryptPassword(stored: String?): String {
+        if (stored.isNullOrEmpty()) return ""
+        decryptedPassword?.let { (cipherText, plain) -> if (cipherText == stored) return plain }
+        val plain = credentialCipher.decrypt(stored).orEmpty()
+        decryptedPassword = stored to plain
+        return plain
+    }
+
+    // Every DataStore write (speed, layout, refresh time...) re-emits here. Decrypting is
+    // Keystore IPC, so it is cached per stored value and kept off the collector's (main) thread.
     val gPodderConfig: Flow<GPodderConfig> = dataStore.data.map { prefs ->
         GPodderConfig(
             serverUrl = prefs[Keys.GPODDER_SERVER_URL].orEmpty(),
             username = prefs[Keys.GPODDER_USERNAME].orEmpty(),
-            password = prefs[Keys.GPODDER_PASSWORD]?.let { credentialCipher.decrypt(it) }.orEmpty(),
+            password = decryptPassword(prefs[Keys.GPODDER_PASSWORD]),
             deviceId = prefs[Keys.GPODDER_DEVICE_ID].orEmpty(),
             lastSubscriptionSyncSec = prefs[Keys.GPODDER_LAST_SUB_SYNC] ?: 0L,
             lastEpisodeSyncSec = prefs[Keys.GPODDER_LAST_EP_SYNC] ?: 0L,
             lastSyncCompletedEpochMs = prefs[Keys.GPODDER_LAST_SYNC_EPOCH] ?: 0L
         )
-    }
+    }.distinctUntilChanged().flowOn(Dispatchers.IO)
 
     val lastFeedRefreshEpochMs: Flow<Long> = dataStore.data.map { prefs ->
         prefs[Keys.LAST_FEED_REFRESH_EPOCH] ?: 0L

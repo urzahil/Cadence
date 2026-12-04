@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
@@ -50,6 +51,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.KeyboardType
@@ -68,7 +70,8 @@ fun SettingsScreen(
     playbackPreferences: PlaybackPreferences,
     downloadedBytes: Long,
     isRefreshing: Boolean,
-    isBusy: Boolean,
+    isGPodderBusy: Boolean,
+    isImportingOpml: Boolean,
     onSetSkipBackward: (Int) -> Unit,
     onSetSkipForward: (Int) -> Unit,
     onSetAutoDownloadNewEpisodes: (Boolean) -> Unit,
@@ -206,7 +209,14 @@ fun SettingsScreen(
                     }
 
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            // The whole row toggles, and TalkBack reads label and state as one switch.
+                            .toggleable(
+                                value = playbackPreferences.autoDownloadNewEpisodes,
+                                role = Role.Switch,
+                                onValueChange = onSetAutoDownloadNewEpisodes
+                            ),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
@@ -223,7 +233,7 @@ fun SettingsScreen(
                         }
                         Switch(
                             checked = playbackPreferences.autoDownloadNewEpisodes,
-                            onCheckedChange = onSetAutoDownloadNewEpisodes
+                            onCheckedChange = null
                         )
                     }
 
@@ -231,6 +241,11 @@ fun SettingsScreen(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .toggleable(
+                                    value = playbackPreferences.autoDownloadUnmeteredOnly,
+                                    role = Role.Switch,
+                                    onValueChange = onSetAutoDownloadUnmeteredOnly
+                                )
                                 .padding(start = 12.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween
@@ -248,7 +263,7 @@ fun SettingsScreen(
                             }
                             Switch(
                                 checked = playbackPreferences.autoDownloadUnmeteredOnly,
-                                onCheckedChange = onSetAutoDownloadUnmeteredOnly
+                                onCheckedChange = null
                             )
                         }
                     }
@@ -256,7 +271,14 @@ fun SettingsScreen(
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
 
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            // The whole row toggles, and TalkBack reads label and state as one switch.
+                            .toggleable(
+                                value = playbackPreferences.autoDeletePlayedDownloads,
+                                role = Role.Switch,
+                                onValueChange = onSetAutoDeletePlayedDownloads
+                            ),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
@@ -273,7 +295,7 @@ fun SettingsScreen(
                         }
                         Switch(
                             checked = playbackPreferences.autoDeletePlayedDownloads,
-                            onCheckedChange = onSetAutoDeletePlayedDownloads
+                            onCheckedChange = null
                         )
                     }
 
@@ -299,7 +321,7 @@ fun SettingsScreen(
                                 FilledTonalIconButton(
                                     onClick = { onSetAutoDeletePlayedHours(prevHours) },
                                     enabled = currentHours > hourSteps.first(),
-                                    modifier = Modifier.size(36.dp)
+                                    modifier = Modifier.size(48.dp)
                                 ) {
                                     Icon(
                                         imageVector = Icons.Rounded.Remove,
@@ -316,7 +338,7 @@ fun SettingsScreen(
                                 FilledTonalIconButton(
                                     onClick = { onSetAutoDeletePlayedHours(nextHours) },
                                     enabled = currentHours < hourSteps.last(),
-                                    modifier = Modifier.size(36.dp)
+                                    modifier = Modifier.size(48.dp)
                                 ) {
                                     Icon(
                                         imageVector = Icons.Rounded.Add,
@@ -370,7 +392,7 @@ fun SettingsScreen(
                         label = { Text("Server URL") },
                         placeholder = { Text("https://gpodder.net or https://pods.yourdomain.tld") },
                         singleLine = true,
-                        enabled = !isBusy,
+                        enabled = !isGPodderBusy,
                         isError = serverIsCleartext,
                         supportingText = if (serverIsCleartext) {
                             { Text("Unencrypted http:// — your password is sent in plain text. Use https:// if your server supports it.") }
@@ -386,7 +408,7 @@ fun SettingsScreen(
                         onValueChange = { username = it },
                         label = { Text("Username") },
                         singleLine = true,
-                        enabled = !isBusy,
+                        enabled = !isGPodderBusy,
                         modifier = Modifier.fillMaxWidth()
                     )
 
@@ -397,7 +419,7 @@ fun SettingsScreen(
                         visualTransformation = PasswordVisualTransformation(),
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
                         singleLine = true,
-                        enabled = !isBusy,
+                        enabled = !isGPodderBusy,
                         modifier = Modifier.fillMaxWidth()
                     )
 
@@ -416,7 +438,7 @@ fun SettingsScreen(
                             )
                         },
                         singleLine = true,
-                        enabled = !isBusy,
+                        enabled = !isGPodderBusy,
                         modifier = Modifier.fillMaxWidth()
                     )
 
@@ -427,10 +449,10 @@ fun SettingsScreen(
                         Button(
                             onClick = { onConnectGPodder(serverUrl, username, password, deviceId) },
                             enabled = serverUrl.isNotBlank() && username.isNotBlank() && password.isNotBlank() &&
-                                deviceIdValid && !isBusy,
+                                deviceIdValid && !isGPodderBusy,
                             modifier = Modifier.weight(1f)
                         ) {
-                            if (isBusy) {
+                            if (isGPodderBusy) {
                                 CircularProgressIndicator(
                                     modifier = Modifier
                                         .size(18.dp)
@@ -448,7 +470,7 @@ fun SettingsScreen(
                                     password = ""
                                     onDisconnectGPodder()
                                 },
-                                enabled = !isBusy
+                                enabled = !isGPodderBusy
                             ) {
                                 Icon(Icons.Rounded.LinkOff, contentDescription = null, modifier = Modifier.size(18.dp))
                                 Spacer(Modifier.size(6.dp))
@@ -460,7 +482,7 @@ fun SettingsScreen(
                     if (gPodderConfig.isConfigured) {
                         FilledTonalButton(
                             onClick = onSyncNow,
-                            enabled = !isRefreshing && !isBusy,
+                            enabled = !isRefreshing && !isGPodderBusy,
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Icon(Icons.Rounded.Sync, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -495,7 +517,7 @@ fun SettingsScreen(
                     ) {
                         FilledTonalButton(
                             onClick = onImportOpml,
-                            enabled = !isBusy,
+                            enabled = !isImportingOpml,
                             modifier = Modifier.weight(1f)
                         ) {
                             Icon(Icons.Rounded.FileUpload, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -504,7 +526,7 @@ fun SettingsScreen(
                         }
                         OutlinedButton(
                             onClick = onExportOpml,
-                            enabled = !isBusy,
+                            enabled = !isImportingOpml,
                             modifier = Modifier.weight(1f)
                         ) {
                             Icon(Icons.Rounded.FileDownload, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -593,7 +615,7 @@ private fun SkipIntervalRow(
             FilledTonalIconButton(
                 onClick = onDecrement,
                 enabled = seconds > SyncPreferences.MIN_SKIP_SEC,
-                modifier = Modifier.size(36.dp)
+                modifier = Modifier.size(48.dp)
             ) {
                 Icon(
                     imageVector = Icons.Rounded.Remove,
@@ -610,7 +632,7 @@ private fun SkipIntervalRow(
             FilledTonalIconButton(
                 onClick = onIncrement,
                 enabled = seconds < SyncPreferences.MAX_SKIP_SEC,
-                modifier = Modifier.size(36.dp)
+                modifier = Modifier.size(48.dp)
             ) {
                 Icon(
                     imageVector = Icons.Rounded.Add,

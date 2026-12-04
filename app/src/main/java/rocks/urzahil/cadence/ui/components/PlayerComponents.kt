@@ -59,6 +59,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Slider
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.SwipeToDismissBox
 import androidx.compose.material3.SwipeToDismissBoxValue
@@ -138,11 +140,13 @@ fun DownloadChip(
     onDownload: () -> Unit,
     onCancel: () -> Unit,
     onDelete: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true
 ) {
     when (episode.downloadState) {
         DownloadState.NONE, DownloadState.FAILED -> AssistChip(
             onClick = onDownload,
+            enabled = enabled,
             modifier = modifier,
             label = { Text(if (episode.downloadState == DownloadState.FAILED) "Retry download" else "Download") },
             leadingIcon = {
@@ -150,17 +154,35 @@ fun DownloadChip(
             }
         )
         DownloadState.DOWNLOADING -> {
-            val pct = (episode.downloadProgress * 100).toInt()
+            // A negative progress means the server sent no size: show bytes so far instead.
+            val sizeUnknown = episode.downloadProgress < 0f
+            val pct = (episode.downloadProgress.coerceAtLeast(0f) * 100).toInt()
+            val soFar = episode.fileSizeBytes.takeIf { it > 0L }?.let { FormatUtils.formatFileSize(it) }
+            val label = when {
+                !sizeUnknown -> "Downloading $pct%"
+                soFar != null -> "Downloading… $soFar"
+                else -> "Downloading…"
+            }
+            val description = if (sizeUnknown) {
+                "Downloading${soFar?.let { ", $it so far" }.orEmpty()}. Tap to cancel."
+            } else {
+                "Downloading $pct percent. Tap to cancel."
+            }
             AssistChip(
                 onClick = onCancel,
-                modifier = modifier.semantics { contentDescription = "Downloading $pct percent. Tap to cancel." },
-                label = { Text("Downloading $pct%") },
+                enabled = enabled,
+                modifier = modifier.semantics { contentDescription = description },
+                label = { Text(label) },
                 leadingIcon = {
-                    CircularProgressIndicator(
-                        progress = { episode.downloadProgress },
-                        modifier = Modifier.size(16.dp),
-                        strokeWidth = 2.dp
-                    )
+                    if (sizeUnknown) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                    } else {
+                        CircularProgressIndicator(
+                            progress = { episode.downloadProgress },
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp
+                        )
+                    }
                 },
                 trailingIcon = {
                     Icon(Icons.Rounded.Close, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -169,6 +191,7 @@ fun DownloadChip(
         }
         DownloadState.DOWNLOADED -> AssistChip(
             onClick = onDelete,
+            enabled = enabled,
             modifier = modifier.semantics { contentDescription = "Downloaded. Tap to delete the download." },
             label = { Text("Downloaded") },
             leadingIcon = {
@@ -190,9 +213,10 @@ fun DownloadChip(
 fun PlayedToggle(
     isPlayed: Boolean,
     onToggle: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true
 ) {
-    IconToggleButton(checked = isPlayed, onCheckedChange = { onToggle() }, modifier = modifier) {
+    IconToggleButton(checked = isPlayed, onCheckedChange = { onToggle() }, enabled = enabled, modifier = modifier) {
         Icon(
             imageVector = Icons.Rounded.CheckCircle,
             contentDescription = if (isPlayed) "Played. Mark as unplayed" else "Mark as played",
@@ -402,13 +426,19 @@ fun EpisodeCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                // In selection mode a tap anywhere on the card toggles selection.
                 DownloadChip(
                     episode = episode,
                     onDownload = onDownloadClick,
                     onCancel = onCancelDownloadClick,
-                    onDelete = onDeleteDownloadClick
+                    onDelete = onDeleteDownloadClick,
+                    enabled = !inSelectionMode
                 )
-                PlayedToggle(isPlayed = episode.isPlayed, onToggle = onTogglePlayedClick)
+                PlayedToggle(
+                    isPlayed = episode.isPlayed,
+                    onToggle = onTogglePlayedClick,
+                    enabled = !inSelectionMode
+                )
             }
         }
     }
@@ -581,7 +611,7 @@ fun MiniPlayerBar(
                                 )
                             }
                         }
-                        IconButton(onClick = onDismiss, modifier = Modifier.size(40.dp)) {
+                        IconButton(onClick = onDismiss, modifier = Modifier.size(48.dp)) {
                             Icon(
                                 imageVector = Icons.Rounded.Close,
                                 contentDescription = "Stop playback",
@@ -619,7 +649,8 @@ fun NowPlayingSheet(
     onSetSpeed: (Float) -> Unit,
     onDownloadEpisode: (EpisodeEntity) -> Unit,
     onCancelDownload: (String) -> Unit,
-    onDeleteDownload: (EpisodeEntity) -> Unit
+    onDeleteDownload: (EpisodeEntity) -> Unit,
+    snackbarHostState: SnackbarHostState? = null
 ) {
     val current = playbackState.currentEpisode ?: return
     val sheetState = rememberBottomSheetState(
@@ -640,164 +671,175 @@ fun NowPlayingSheet(
         sheetState = sheetState,
         shape = RoundedCornerShape(topStart = 32.dp, topEnd = 32.dp)
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 24.dp)
-                .padding(bottom = 36.dp),
-            horizontalAlignment = Alignment.CenterHorizontally
-        ) {
-            PodcastArtwork(
-                url = current.episode.artworkUrl.ifBlank { current.podcast.artworkUrl },
-                contentDescription = "Artwork for ${current.podcast.title}",
-                cornerRadius = 28.dp,
-                modifier = Modifier
-                    .fillMaxWidth(0.76f)
-                    .aspectRatio(1f)
-            )
-
-            Spacer(Modifier.height(22.dp))
-
-            Text(
-                text = current.podcast.title,
-                style = MaterialTheme.typography.labelLarge,
-                color = MaterialTheme.colorScheme.primary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-            Spacer(Modifier.height(4.dp))
-            Text(
-                text = current.episode.title,
-                style = MaterialTheme.typography.headlineSmall,
-                maxLines = 3,
-                overflow = TextOverflow.Ellipsis
-            )
-
-            Spacer(Modifier.height(18.dp))
-
-            val live = position.value
-            val durationMs = live.durationMs
-            val canSeek = durationMs > 0L
-            val sliderValue = scrubValue ?: live.progress
-            Slider(
-                value = sliderValue,
-                onValueChange = { scrubValue = it },
-                onValueChangeFinished = {
-                    scrubValue?.let { onSeekTo((it * durationMs).toLong()) }
-                    scrubValue = null
-                },
-                // Unknown duration (some streams): seeking would jump to 0:00, so disable it.
-                enabled = canSeek,
+        // The sheet is its own window above the app's Scaffold, so messages are shown here too.
+        Box(modifier = Modifier.fillMaxWidth()) {
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .semantics { contentDescription = "Playback position" }
-            )
-
-            val displayedPositionMs = scrubValue?.let { (it * durationMs).toLong() } ?: live.positionMs
-            val isDownloaded = current.episode.downloadState == DownloadState.DOWNLOADED
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 24.dp)
+                    .padding(bottom = 36.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                Text(
-                    text = FormatUtils.formatDuration(displayedPositionMs),
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                PodcastArtwork(
+                    url = current.episode.artworkUrl.ifBlank { current.podcast.artworkUrl },
+                    contentDescription = "Artwork for ${current.podcast.title}",
+                    cornerRadius = 28.dp,
+                    modifier = Modifier
+                        .fillMaxWidth(0.76f)
+                        .aspectRatio(1f)
                 )
-                if (!playbackState.isOfflinePlayback) {
+
+                Spacer(Modifier.height(22.dp))
+
+                Text(
+                    text = current.podcast.title,
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.primary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = current.episode.title,
+                    style = MaterialTheme.typography.headlineSmall,
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis
+                )
+
+                Spacer(Modifier.height(18.dp))
+
+                val live = position.value
+                val durationMs = live.durationMs
+                val canSeek = durationMs > 0L
+                val sliderValue = scrubValue ?: live.progress
+                Slider(
+                    value = sliderValue,
+                    onValueChange = { scrubValue = it },
+                    onValueChangeFinished = {
+                        scrubValue?.let { onSeekTo((it * durationMs).toLong()) }
+                        scrubValue = null
+                    },
+                    // Unknown duration (some streams): seeking would jump to 0:00, so disable it.
+                    enabled = canSeek,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .semantics { contentDescription = "Playback position" }
+                )
+
+                val displayedPositionMs = scrubValue?.let { (it * durationMs).toLong() } ?: live.positionMs
+                val isDownloaded = current.episode.downloadState == DownloadState.DOWNLOADED
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
                     Text(
-                        text = "Streaming",
+                        text = FormatUtils.formatDuration(displayedPositionMs),
                         style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.primary
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    if (!playbackState.isOfflinePlayback) {
+                        Text(
+                            text = "Streaming",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                    Text(
+                        text = if (canSeek) FormatUtils.formatDuration(durationMs) else "--:--",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
-                Text(
-                    text = if (canSeek) FormatUtils.formatDuration(durationMs) else "--:--",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
 
-            Spacer(Modifier.height(20.dp))
+                Spacer(Modifier.height(20.dp))
 
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(20.dp)
-            ) {
-                SkipButton(
-                    seconds = skipBackwardSec,
-                    forward = false,
-                    onClick = onSkipBackward
-                )
-
-                FilledIconButton(
-                    onClick = onTogglePlayPause,
-                    shape = RoundedCornerShape(bigButtonCorner),
-                    modifier = Modifier.size(width = 88.dp, height = 76.dp)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(20.dp)
                 ) {
-                    if (playbackState.isBuffering) {
-                        CircularProgressIndicator(
-                            modifier = Modifier
-                                .size(28.dp)
-                                .semantics { contentDescription = "Buffering" },
-                            color = MaterialTheme.colorScheme.onPrimary,
-                            strokeWidth = 3.dp
-                        )
-                    } else {
-                        Icon(
-                            imageVector = if (playbackState.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                            contentDescription = if (playbackState.isPlaying) "Pause" else "Play",
-                            modifier = Modifier.size(38.dp)
-                        )
+                    SkipButton(
+                        seconds = skipBackwardSec,
+                        forward = false,
+                        onClick = onSkipBackward
+                    )
+
+                    FilledIconButton(
+                        onClick = onTogglePlayPause,
+                        shape = RoundedCornerShape(bigButtonCorner),
+                        modifier = Modifier.size(width = 88.dp, height = 76.dp)
+                    ) {
+                        if (playbackState.isBuffering) {
+                            CircularProgressIndicator(
+                                modifier = Modifier
+                                    .size(28.dp)
+                                    .semantics { contentDescription = "Buffering" },
+                                color = MaterialTheme.colorScheme.onPrimary,
+                                strokeWidth = 3.dp
+                            )
+                        } else {
+                            Icon(
+                                imageVector = if (playbackState.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                                contentDescription = if (playbackState.isPlaying) "Pause" else "Play",
+                                modifier = Modifier.size(38.dp)
+                            )
+                        }
                     }
+
+                    SkipButton(
+                        seconds = skipForwardSec,
+                        forward = true,
+                        onClick = onSkipForward
+                    )
                 }
 
-                SkipButton(
-                    seconds = skipForwardSec,
-                    forward = true,
-                    onClick = onSkipForward
-                )
-            }
+                Spacer(Modifier.height(18.dp))
 
-            Spacer(Modifier.height(18.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    val speedLabel = FormatUtils.formatSpeed(playbackState.playbackSpeed)
+                    AssistChip(
+                        onClick = { onSetSpeed(nextSpeed(playbackState.playbackSpeed)) },
+                        modifier = Modifier.semantics {
+                            contentDescription = "Playback speed $speedLabel. Tap to change."
+                        },
+                        label = { Text(speedLabel) },
+                        leadingIcon = {
+                            Icon(Icons.Rounded.Speed, contentDescription = null, modifier = Modifier.size(18.dp))
+                        }
+                    )
+                    DownloadChip(
+                        episode = current.episode,
+                        onDownload = { onDownloadEpisode(current.episode) },
+                        onCancel = { onCancelDownload(current.episode.guid) },
+                        onDelete = { onDeleteDownload(current.episode) }
+                    )
+                }
+                if (isDownloaded && !playbackState.isOfflinePlayback) {
+                    Text(
+                        text = "Downloaded — plays offline next time",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(top = 4.dp)
+                    )
+                }
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                val speedLabel = FormatUtils.formatSpeed(playbackState.playbackSpeed)
-                AssistChip(
-                    onClick = { onSetSpeed(nextSpeed(playbackState.playbackSpeed)) },
-                    modifier = Modifier.semantics {
-                        contentDescription = "Playback speed $speedLabel. Tap to change."
-                    },
-                    label = { Text(speedLabel) },
-                    leadingIcon = {
-                        Icon(Icons.Rounded.Speed, contentDescription = null, modifier = Modifier.size(18.dp))
-                    }
-                )
-                DownloadChip(
-                    episode = current.episode,
-                    onDownload = { onDownloadEpisode(current.episode) },
-                    onCancel = { onCancelDownload(current.episode.guid) },
-                    onDelete = { onDeleteDownload(current.episode) }
-                )
+                if (current.episode.description.isNotBlank()) {
+                    Spacer(Modifier.height(20.dp))
+                    ShowNotes(current.episode.description)
+                }
             }
-            if (isDownloaded && !playbackState.isOfflinePlayback) {
-                Text(
-                    text = "Downloaded — plays offline next time",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(top = 4.dp)
+            if (snackbarHostState != null) {
+                SnackbarHost(
+                    hostState = snackbarHostState,
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(16.dp)
                 )
-            }
-
-            if (current.episode.description.isNotBlank()) {
-                Spacer(Modifier.height(20.dp))
-                ShowNotes(current.episode.description)
             }
         }
     }

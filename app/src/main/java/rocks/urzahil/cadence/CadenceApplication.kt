@@ -4,16 +4,23 @@ import android.app.Application
 import rocks.urzahil.cadence.data.download.EpisodeDownloadManager
 import rocks.urzahil.cadence.data.gpodder.GPodderClient
 import rocks.urzahil.cadence.data.local.CadenceDatabase
+import rocks.urzahil.cadence.data.network.UserAgentInterceptor
 import rocks.urzahil.cadence.data.preferences.SyncPreferences
 import rocks.urzahil.cadence.data.repository.PodcastRepository
 import rocks.urzahil.cadence.data.rss.RssFeedParser
 import rocks.urzahil.cadence.playback.PlaybackController
+import coil3.ImageLoader
+import coil3.PlatformContext
+import coil3.SingletonImageLoader
+import coil3.network.okhttp.OkHttpNetworkFetcherFactory
 import okhttp3.OkHttpClient
 import java.io.File
 import java.util.concurrent.TimeUnit
 
 class AppContainer(application: Application) {
-    private val okHttpClient: OkHttpClient = OkHttpClient.Builder()
+    /** Shared by feeds, downloads, gPodder and artwork: one connection pool, one User-Agent. */
+    val okHttpClient: OkHttpClient = OkHttpClient.Builder()
+        .addInterceptor(UserAgentInterceptor)
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(30, TimeUnit.SECONDS)
         .followRedirects(true)
@@ -44,7 +51,7 @@ class AppContainer(application: Application) {
     )
 }
 
-class CadenceApplication : Application() {
+class CadenceApplication : Application(), SingletonImageLoader.Factory {
     lateinit var container: AppContainer
         private set
 
@@ -52,4 +59,9 @@ class CadenceApplication : Application() {
         super.onCreate()
         container = AppContainer(this)
     }
+
+    override fun newImageLoader(context: PlatformContext): ImageLoader =
+        ImageLoader.Builder(context)
+            .components { add(OkHttpNetworkFetcherFactory(callFactory = { container.okHttpClient })) }
+            .build()
 }

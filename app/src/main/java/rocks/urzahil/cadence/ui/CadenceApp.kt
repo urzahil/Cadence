@@ -96,7 +96,9 @@ fun CadenceApp(viewModel: MainViewModel) {
     val podcasts by viewModel.podcasts.collectAsStateWithLifecycle()
     val podcastListLayout by viewModel.podcastListLayout.collectAsStateWithLifecycle()
     val isRefreshing by viewModel.isRefreshing.collectAsStateWithLifecycle()
-    val isBusy by viewModel.isBusy.collectAsStateWithLifecycle()
+    val isSubscribing by viewModel.isSubscribing.collectAsStateWithLifecycle()
+    val isGPodderBusy by viewModel.isConnectingGPodder.collectAsStateWithLifecycle()
+    val isImportingOpml by viewModel.isImportingOpml.collectAsStateWithLifecycle()
     val playbackState by viewModel.playbackState.collectAsStateWithLifecycle()
     // Kept as a State object and only read by the composables that display it,
     // so the twice-a-second position ticks don't recompose the whole app.
@@ -252,7 +254,7 @@ fun CadenceApp(viewModel: MainViewModel) {
                     podcasts = podcasts,
                     layout = podcastListLayout,
                     isRefreshing = isRefreshing,
-                    isBusy = isBusy,
+                    isBusy = isSubscribing,
                     onRefresh = { viewModel.refreshAll(isStartup = false) },
                     onSubscribeFeed = viewModel::subscribeToFeed,
                     onOpenPodcast = { navController.navigate(podcastRoute(it)) },
@@ -267,7 +269,8 @@ fun CadenceApp(viewModel: MainViewModel) {
                     playbackPreferences = playbackPreferences,
                     downloadedBytes = downloadedBytes,
                     isRefreshing = isRefreshing,
-                    isBusy = isBusy,
+                    isGPodderBusy = isGPodderBusy,
+                    isImportingOpml = isImportingOpml,
                     onSetSkipBackward = viewModel::setSkipBackwardSec,
                     onSetSkipForward = viewModel::setSkipForwardSec,
                     onSetAutoDownloadNewEpisodes = viewModel::setAutoDownloadNewEpisodes,
@@ -353,7 +356,8 @@ fun CadenceApp(viewModel: MainViewModel) {
             onSetSpeed = viewModel::setPlaybackSpeed,
             onDownloadEpisode = viewModel::downloadEpisode,
             onCancelDownload = viewModel::cancelDownload,
-            onDeleteDownload = requestDeleteDownload
+            onDeleteDownload = requestDeleteDownload,
+            snackbarHostState = snackbarHostState
         )
     }
 

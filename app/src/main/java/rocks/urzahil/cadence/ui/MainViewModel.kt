@@ -12,9 +12,12 @@ import rocks.urzahil.cadence.data.preferences.GPodderConfig
 import rocks.urzahil.cadence.data.preferences.PlaybackPreferences
 import rocks.urzahil.cadence.data.preferences.PodcastListLayout
 import rocks.urzahil.cadence.data.repository.PodcastRepository
+import rocks.urzahil.cadence.data.repository.runCatchingCancellable
 import rocks.urzahil.cadence.playback.PlaybackController
 import rocks.urzahil.cadence.playback.PlaybackPosition
 import rocks.urzahil.cadence.playback.PlaybackUiState
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -49,9 +52,18 @@ class MainViewModel(
 
     private val _isRefreshing = MutableStateFlow(false)
     val isRefreshing: StateFlow<Boolean> = _isRefreshing.asStateFlow()
+    private var refreshJob: Job? = null
 
-    private val _isBusy = MutableStateFlow(false)
-    val isBusy: StateFlow<Boolean> = _isBusy.asStateFlow()
+    // One flag per operation, so e.g. an OPML import doesn't disable the "Add RSS" dialog and
+    // one operation finishing can't clear another's busy state.
+    private val _isSubscribing = MutableStateFlow(false)
+    val isSubscribing: StateFlow<Boolean> = _isSubscribing.asStateFlow()
+
+    private val _isImportingOpml = MutableStateFlow(false)
+    val isImportingOpml: StateFlow<Boolean> = _isImportingOpml.asStateFlow()
+
+    private val _isConnectingGPodder = MutableStateFlow(false)
+    val isConnectingGPodder: StateFlow<Boolean> = _isConnectingGPodder.asStateFlow()
 
     // A channel, not a SharedFlow: messages wait for a collector instead of being dropped.
     private val _messages = Channel<UiMessage>(Channel.BUFFERED)
@@ -96,16 +108,25 @@ class MainViewModel(
                 post("Not enough storage to download \"${episode.title}\". Free up some space and try again.")
             }
         }
+        viewModelScope.launch {
+            playbackController.errors.collect { message -> post(message) }
+        }
     }
 
     /** Runs once per app process launch. Zero background OS jobs when the app is closed. */
     private fun runStartupTasksOnce() {
         if (hasRunStartupTasks.compareAndSet(false, true)) {
             _isRefreshing.value = true
-            viewModelScope.launch {
-                runCatching { repository.runStartupMaintenance() }
+            val job = viewModelScope.launch {
+                runCatchingCancellable { repository.runStartupMaintenance() }
                 _isRefreshing.value = false
                 refreshAll(isStartup = true)
+                refreshJob?.join()
+            }
+            // If the screen goes away before startup finished (its scope is cancelled), let the
+            // next ViewModel in this process run it again instead of skipping it.
+            job.invokeOnCompletion { cause ->
+                if (cause is CancellationException) hasRunStartupTasks.set(false)
             }
         }
     }
@@ -163,7 +184,7 @@ class MainViewModel(
         // Checked and set synchronously so two quick calls can't both start a refresh.
         if (_isRefreshing.value) return
         _isRefreshing.value = true
-        viewModelScope.launch {
+        refreshJob = viewModelScope.launch {
             runCatching {
                 repository.refreshAll()
             }.onSuccess { summary ->
@@ -189,7 +210,7 @@ class MainViewModel(
     fun subscribeToFeed(feedUrl: String, onResult: (String?) -> Unit) {
         if (feedUrl.isBlank()) return
         viewModelScope.launch {
-            _isBusy.value = true
+            _isSubscribing.value = true
             runCatching {
                 repository.subscribeToFeed(feedUrl)
             }.onSuccess { podcast ->
@@ -198,7 +219,7 @@ class MainViewModel(
             }.onFailure { err ->
                 onResult("Could not add feed: ${err.message ?: "Invalid RSS URL"}")
             }
-            _isBusy.value = false
+            _isSubscribing.value = false
         }
     }
 
@@ -212,7 +233,7 @@ class MainViewModel(
 
     fun importOpml(uri: Uri) {
         viewModelScope.launch {
-            _isBusy.value = true
+            _isImportingOpml.value = true
             runCatching {
                 repository.importOpml(uri)
             }.onSuccess { result ->
@@ -221,7 +242,7 @@ class MainViewModel(
             }.onFailure { err ->
                 post("OPML import failed: ${err.message ?: "Invalid file"}")
             }
-            _isBusy.value = false
+            _isImportingOpml.value = false
         }
     }
 
@@ -285,15 +306,17 @@ class MainViewModel(
     /** Marks episodes played/unplayed and offers an Undo that restores each one's previous state. */
     fun markEpisodesPlayed(episodes: List<EpisodeEntity>, isPlayed: Boolean) {
         if (episodes.isEmpty()) return
-        val previous = episodes.associate { it.guid to it.isPlayed }
         viewModelScope.launch {
+            // Captured fresh from the database, position included: Undo must give back
+            // listening progress, not just the played flag (marking resets the position).
+            val previous = repository.getPlayStates(episodes.map { it.guid })
             repository.setEpisodesPlayed(episodes.map { it.guid }, isPlayed)
             val label = if (isPlayed) "played" else "unplayed"
             val text = if (episodes.size == 1) "Marked as $label" else "Marked ${episodes.size} episodes as $label"
             post(text, actionLabel = "Undo") {
                 // Only the episodes whose state actually changed need reverting.
-                val changed = previous.filterValues { wasPlayed -> wasPlayed != isPlayed }.keys
-                viewModelScope.launch { repository.setEpisodesPlayed(changed, !isPlayed) }
+                val changed = previous.filter { it.isPlayed != isPlayed }
+                viewModelScope.launch { repository.restorePlayStates(changed) }
             }
         }
     }
@@ -305,7 +328,7 @@ class MainViewModel(
         deviceId: String
     ) {
         viewModelScope.launch {
-            _isBusy.value = true
+            _isConnectingGPodder.value = true
             runCatching {
                 repository.testAndSaveGPodderConfig(serverUrl, username, password, deviceId)
             }.onSuccess {
@@ -314,7 +337,7 @@ class MainViewModel(
             }.onFailure { err ->
                 post(err.message ?: "Could not connect to gPodder server")
             }
-            _isBusy.value = false
+            _isConnectingGPodder.value = false
         }
     }
 
