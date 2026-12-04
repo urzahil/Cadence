@@ -1,0 +1,4 @@
+-keepattributes *Annotation*, Signature, InnerClasses, EnclosingMethod
+-keep class com.cadence.podcast.data.gpodder.** { *; }
+-dontwarn okhttp3.**
+-dontwarn okio.**
