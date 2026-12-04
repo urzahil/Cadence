@@ -11,3 +11,7 @@ A clean, Material 3 Expressive Android podcast player built with Kotlin, Jetpack
 - **Custom gPodder v2 Sync**: Connect to `gpodder.net` or any self-hosted gPodder API v2 server with custom URL and authentication (HTTP Basic + session cookies). Syncs both subscriptions and episode playback progress; the password is encrypted with an Android Keystore key.
 - **RSS, Atom & OPML**: Subscribe directly via RSS or Atom feed URL or import/export OPML subscription files (no built-in search).
 - **Zero Background Jobs**: No `WorkManager`, alarms, or background polling. Feeds and gPodder sync run strictly on app startup and when you pull down to refresh or tap Sync Now.
+
+## License
+
+Released under the [GNU General Public License v3.0](LICENSE).
