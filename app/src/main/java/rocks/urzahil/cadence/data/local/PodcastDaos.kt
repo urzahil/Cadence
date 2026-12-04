@@ -160,6 +160,10 @@ interface EpisodeDao {
         playedAtEpochMs: Long = System.currentTimeMillis()
     )
 
+    /** Fills in a length measured from the audio file; never replaces a known one. */
+    @Query("UPDATE episodes SET durationMs = :durationMs WHERE guid = :guid AND durationMs <= 0")
+    suspend fun setDurationIfUnknown(guid: String, durationMs: Long)
+
     /** Puts back exactly the played state an Undo captured, position included. */
     @Query(
         """

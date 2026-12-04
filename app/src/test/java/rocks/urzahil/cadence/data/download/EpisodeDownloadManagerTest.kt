@@ -30,6 +30,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import java.io.File
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 @RunWith(RobolectricTestRunner::class)
 class EpisodeDownloadManagerTest {
@@ -198,6 +199,48 @@ class EpisodeDownloadManagerTest {
 
         assertEquals(1f, state(episode.guid).downloadProgress)
         assertEquals(3L * 1024 * 1024, state(episode.guid).fileSizeBytes)
+    }
+
+    private fun managerReadingDuration(readDurationMs: (File) -> Long) =
+        EpisodeDownloadManager(
+            downloadDir, OkHttpClient(), database.episodeDao(),
+            availableBytes = { Long.MAX_VALUE / 2 }, readDurationMs = readDurationMs
+        )
+
+    @Test
+    fun downloadFillsInUnknownDurationFromTheFile() = runBlocking {
+        val measuring = managerReadingDuration { 1_234_000L }
+        server.enqueue(MockResponse().setBody(Buffer().write(ByteArray(1024))))
+        val episode = insertEpisode("no-duration")
+
+        measuring.downloadEpisode(episode)
+        awaitCondition { state(episode.guid).downloadState == DownloadState.DOWNLOADED }
+
+        assertEquals(1_234_000L, state(episode.guid).durationMs)
+    }
+
+    @Test
+    fun downloadKeepsTheFeedDurationAndSurvivesUnreadableFiles() = runBlocking {
+        val reads = AtomicInteger(0)
+        val measuring = managerReadingDuration {
+            reads.incrementAndGet()
+            error("not an audio file")
+        }
+        server.enqueue(MockResponse().setBody(Buffer().write(ByteArray(1024))))
+        server.enqueue(MockResponse().setBody(Buffer().write(ByteArray(1024))))
+        val known = insertEpisode("known").copy(durationMs = 60_000L)
+        database.episodeDao().setDurationIfUnknown(known.guid, 60_000L)
+        val unreadable = insertEpisode("unreadable")
+
+        measuring.downloadEpisode(known)
+        measuring.downloadEpisode(unreadable)
+        awaitCondition { state(known.guid).downloadState == DownloadState.DOWNLOADED }
+        awaitCondition { state(unreadable.guid).downloadState == DownloadState.DOWNLOADED }
+
+        assertEquals(60_000L, state(known.guid).durationMs)
+        assertEquals(0L, state(unreadable.guid).durationMs)
+        // Only the episode without a length was measured.
+        assertEquals(1, reads.get())
     }
 
     @Test
