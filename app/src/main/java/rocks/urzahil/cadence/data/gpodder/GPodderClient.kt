@@ -1,5 +1,6 @@
 package rocks.urzahil.cadence.data.gpodder
 
+import rocks.urzahil.cadence.data.network.executeCancellable
 import rocks.urzahil.cadence.data.preferences.GPodderConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -62,11 +63,11 @@ class GPodderClient(baseClient: OkHttpClient) {
     suspend fun login(config: GPodderConfig) = withContext(Dispatchers.IO) {
         val request = Request.Builder()
             .url(apiUrl(config, "auth", config.username, "login.json"))
-            .header("Authorization", Credentials.basic(config.username, config.password))
+            .header("Authorization", Credentials.basic(config.username, config.password, Charsets.UTF_8))
             .post("".toRequestBody(null))
             .build()
 
-        client.newCall(request).execute().use { response ->
+        client.newCall(request).executeCancellable { response ->
             response.rejectSchemeChangingRedirect()
             if (!response.isSuccessful) {
                 val reason = if (response.code == 401 || response.code == 403) {
@@ -86,7 +87,7 @@ class GPodderClient(baseClient: OkHttpClient) {
             val request = authenticatedBuilder(apiUrl(config, "devices", config.username, "${config.deviceId}.json"), config)
                 .post(body)
                 .build()
-            client.newCall(request).execute().use { response ->
+            client.newCall(request).executeCancellable { response ->
                 response.requireSuccess("Failed to register device")
             }
         }
@@ -98,7 +99,7 @@ class GPodderClient(baseClient: OkHttpClient) {
         val url = apiUrl(config, "subscriptions", config.username, "${config.deviceId}.json")
             .newBuilder().addQueryParameter("since", sinceSec.toString()).build()
         val request = authenticatedBuilder(url, config).get().build()
-        client.newCall(request).execute().use { response ->
+        client.newCall(request).executeCancellable { response ->
             response.requireSuccess("Subscription fetch failed")
             json.decodeFromString<SubscriptionDeltaResponse>(response.body?.string().orEmpty())
         }
@@ -113,7 +114,7 @@ class GPodderClient(baseClient: OkHttpClient) {
         val request = authenticatedBuilder(apiUrl(config, "subscriptions", config.username, "${config.deviceId}.json"), config)
             .post(payload.toRequestBody(jsonMediaType))
             .build()
-        client.newCall(request).execute().use { response ->
+        client.newCall(request).executeCancellable { response ->
             response.requireSuccess("Subscription upload failed")
             json.decodeFromString<SubscriptionUploadResponse>(response.body?.string().orEmpty())
         }
@@ -126,7 +127,7 @@ class GPodderClient(baseClient: OkHttpClient) {
         val url = apiUrl(config, "episodes", "${config.username}.json")
             .newBuilder().addQueryParameter("since", sinceSec.toString()).build()
         val request = authenticatedBuilder(url, config).get().build()
-        client.newCall(request).execute().use { response ->
+        client.newCall(request).executeCancellable { response ->
             response.requireSuccess("Episode action fetch failed")
             json.decodeFromString<EpisodeActionsResponse>(response.body?.string().orEmpty())
         }
@@ -140,7 +141,7 @@ class GPodderClient(baseClient: OkHttpClient) {
         val request = authenticatedBuilder(apiUrl(config, "episodes", "${config.username}.json"), config)
             .post(payload.toRequestBody(jsonMediaType))
             .build()
-        client.newCall(request).execute().use { response ->
+        client.newCall(request).executeCancellable { response ->
             response.requireSuccess("Episode action upload failed")
             json.decodeFromString<EpisodeActionsUploadResponse>(response.body?.string().orEmpty())
         }
@@ -180,7 +181,7 @@ class GPodderClient(baseClient: OkHttpClient) {
     private fun authenticatedBuilder(url: HttpUrl, config: GPodderConfig): Request.Builder {
         return Request.Builder()
             .url(url)
-            .header("Authorization", Credentials.basic(config.username, config.password))
+            .header("Authorization", Credentials.basic(config.username, config.password, Charsets.UTF_8))
             .header("Accept", "application/json")
     }
 

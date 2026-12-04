@@ -3,6 +3,7 @@ package rocks.urzahil.cadence.data.download
 import rocks.urzahil.cadence.data.local.DownloadState
 import rocks.urzahil.cadence.data.local.EpisodeDao
 import rocks.urzahil.cadence.data.local.EpisodeEntity
+import rocks.urzahil.cadence.data.network.executeCancellable
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -74,61 +75,68 @@ class EpisodeDownloadManager(
     private suspend fun runDownload(episode: EpisodeEntity) {
         val targetFile = fileForEpisode(episode)
         val tempFile = File(episodesDir(), "${targetFile.name}.part")
+        var movedToTarget = false
         try {
             episodeDao.updateDownloadState(episode.guid, DownloadState.DOWNLOADING, 0f, null, 0L)
             downloadPermits.withPermit {
                 val call = okHttpClient.newCall(Request.Builder().url(episode.audioUrl).build())
-                // Abort the blocking socket read as soon as the coroutine is cancelled.
-                val cancelHandle = currentCoroutineContext().job.invokeOnCompletion { call.cancel() }
-                try {
-                    call.execute().use { response ->
-                        if (!response.isSuccessful) throw IllegalStateException("Download HTTP ${response.code}")
-                        val body = response.body ?: throw IllegalStateException("Empty download body")
-                        val totalBytes = body.contentLength()
-                        // Known size: refuse up front rather than fill the disk and fail half-way.
-                        if (totalBytes > 0) requireFreeSpace(totalBytes)
-                        var downloadedBytes = 0L
-                        var nextSpaceCheckAt = SPACE_CHECK_INTERVAL_BYTES
-                        var lastReportedProgress = -1f
+                // Aborts the blocking socket read as soon as the coroutine is cancelled.
+                call.executeCancellable { response ->
+                    if (!response.isSuccessful) throw IllegalStateException("Download HTTP ${response.code}")
+                    val body = response.body ?: throw IllegalStateException("Empty download body")
+                    val totalBytes = body.contentLength()
+                    // Known size: refuse up front rather than fill the disk and fail half-way.
+                    if (totalBytes > 0) requireFreeSpace(totalBytes)
+                    var downloadedBytes = 0L
+                    var nextSpaceCheckAt = SPACE_CHECK_INTERVAL_BYTES
+                    var lastReportedProgress = -1f
+                    var nextUnknownSizeReportAt = UNKNOWN_SIZE_REPORT_INTERVAL_BYTES
 
-                        body.byteStream().use { input ->
-                            FileOutputStream(tempFile).use { output ->
-                                val buffer = ByteArray(16 * 1024)
-                                while (true) {
-                                    currentCoroutineContext().ensureActive()
-                                    val read = input.read(buffer)
-                                    if (read == -1) break
-                                    output.write(buffer, 0, read)
-                                    downloadedBytes += read
-                                    // Size unknown or wrong: keep checking while writing.
-                                    if (downloadedBytes >= nextSpaceCheckAt) {
-                                        requireFreeSpace(0L)
-                                        nextSpaceCheckAt = downloadedBytes + SPACE_CHECK_INTERVAL_BYTES
-                                    }
-                                    if (totalBytes > 0) {
-                                        val progress = (downloadedBytes.toFloat() / totalBytes).coerceIn(0f, 1f)
-                                        if (progress - lastReportedProgress >= 0.03f) {
-                                            lastReportedProgress = progress
-                                            episodeDao.updateDownloadState(
-                                                episode.guid, DownloadState.DOWNLOADING, progress, null, downloadedBytes
-                                            )
-                                        }
-                                    }
+                    body.byteStream().use { input ->
+                        FileOutputStream(tempFile).use { output ->
+                            val buffer = ByteArray(16 * 1024)
+                            while (true) {
+                                currentCoroutineContext().ensureActive()
+                                val read = input.read(buffer)
+                                if (read == -1) break
+                                output.write(buffer, 0, read)
+                                downloadedBytes += read
+                                // Size unknown or wrong: keep checking while writing.
+                                if (downloadedBytes >= nextSpaceCheckAt) {
+                                    requireFreeSpace(0L)
+                                    nextSpaceCheckAt = downloadedBytes + SPACE_CHECK_INTERVAL_BYTES
                                 }
-                                output.flush()
+                                if (totalBytes > 0) {
+                                    val progress = (downloadedBytes.toFloat() / totalBytes).coerceIn(0f, 1f)
+                                    if (progress - lastReportedProgress >= 0.03f) {
+                                        lastReportedProgress = progress
+                                        episodeDao.updateDownloadState(
+                                            episode.guid, DownloadState.DOWNLOADING, progress, null, downloadedBytes
+                                        )
+                                    }
+                                } else if (downloadedBytes >= nextUnknownSizeReportAt) {
+                                    // Size unknown (chunked responses, common with dynamic ad
+                                    // insertion): report bytes so far, with an indeterminate progress.
+                                    nextUnknownSizeReportAt = downloadedBytes + UNKNOWN_SIZE_REPORT_INTERVAL_BYTES
+                                    episodeDao.updateDownloadState(
+                                        episode.guid, DownloadState.DOWNLOADING,
+                                        INDETERMINATE_PROGRESS, null, downloadedBytes
+                                    )
+                                }
                             }
+                            output.flush()
                         }
                     }
-                } finally {
-                    cancelHandle.dispose()
                 }
             }
             currentCoroutineContext().ensureActive()
             if (targetFile.exists()) targetFile.delete()
+            movedToTarget = true
             if (!tempFile.renameTo(targetFile)) {
                 tempFile.copyTo(targetFile, overwrite = true)
                 tempFile.delete()
             }
+            currentCoroutineContext().ensureActive()
             episodeDao.updateDownloadState(
                 episode.guid, DownloadState.DOWNLOADED, 1f, targetFile.absolutePath, targetFile.length()
             )
@@ -138,6 +146,9 @@ class EpisodeDownloadManager(
             // Cleanup must run even though the coroutine may already be cancelled.
             withContext(NonCancellable) {
                 tempFile.delete()
+                // Cancelled (or failed) after the move: the row doesn't point at the file, so
+                // don't leave it behind until the next launch's reconcile().
+                if (movedToTarget) targetFile.delete()
                 episodeDao.updateDownloadState(
                     episode.guid,
                     if (cancelled) DownloadState.NONE else DownloadState.FAILED,
@@ -223,6 +234,12 @@ class EpisodeDownloadManager(
         const val DEFAULT_RESERVED_BYTES = 200L * 1024 * 1024
 
         private const val SPACE_CHECK_INTERVAL_BYTES = 8L * 1024 * 1024
+
+        /** How often bytes-so-far are reported when the server doesn't send a size. */
+        private const val UNKNOWN_SIZE_REPORT_INTERVAL_BYTES = 1L * 1024 * 1024
+
+        /** Stored as the download progress while the total size is unknown. */
+        const val INDETERMINATE_PROGRESS = -1f
 
         /** File extension taken from the last path segment of [audioUrl]; `mp3` when there is none. */
         fun fileExtensionFor(audioUrl: String): String {

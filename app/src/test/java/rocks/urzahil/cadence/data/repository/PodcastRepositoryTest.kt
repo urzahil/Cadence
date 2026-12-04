@@ -449,6 +449,20 @@ class PodcastRepositoryTest {
         assertEquals(100L, prefs.getGPodderConfig().lastSubscriptionSyncSec)
     }
 
+    @Test
+    fun feedSubscribedByGPodderSyncIsNotFetchedTwice() = runBlocking {
+        prefs.saveGPodderCredentials(url("/"), "user", "secret", "phone-1")
+        val remoteFeed = url("/remote.xml")
+        serveGPodder(subscriptionDelta = { json("""{"add": ["$remoteFeed"], "remove": [], "timestamp": 100}""") })
+        serveFeed("/remote.xml", "Remote", twoEpisodes)
+
+        val summary = repository.refreshAll()
+
+        assertNull(summary.gPodderError)
+        assertTrue(database.podcastDao().getPodcast(remoteFeed)!!.isSubscribed)
+        assertEquals(1, requests.count { it.method == "GET" && it.path == "/remote.xml" })
+    }
+
     // Regression: gPodder ran before the feed refresh, so an action for a newly published
     // episode found no local episode and was skipped while the cursor moved past it.
     @Test
@@ -577,5 +591,39 @@ class PodcastRepositoryTest {
         val reverted = database.pendingActionDao().getAllActions()
         assertEquals(count, reverted.size)
         assertTrue(reverted.all { it.action == "new" })
+    }
+
+    // Regression: Undo of "mark played" called setEpisodesPlayed(false), which reset the
+    // position to 0 and lost the listening progress, locally and on gPodder.
+    @Test
+    fun undoOfMarkPlayedRestoresPositionAndQueuesItForGPodder() = runBlocking {
+        prefs.saveGPodderCredentials(url("/"), "user", "secret", "phone-1")
+        serveFeed("/feed.xml", "Show", twoEpisodes)
+        val feedUrl = url("/feed.xml")
+        repository.subscribeToFeed(feedUrl)
+        val ep1 = episodeKey(feedUrl, "ep-1")
+        val ep2 = episodeKey(feedUrl, "ep-2")
+        repository.recordPlaybackProgress(ep1, 600_000, 3_600_000, 0, queueGPodderAction = false)
+
+        val before = repository.getPlayStates(listOf(ep1, ep2))
+        repository.setEpisodesPlayed(listOf(ep1, ep2), isPlayed = true)
+        assertTrue(database.episodeDao().getEpisode(ep1)!!.isPlayed)
+
+        repository.restorePlayStates(before)
+
+        val one = database.episodeDao().getEpisode(ep1)!!
+        assertFalse(one.isPlayed)
+        assertEquals(600_000L, one.positionMs)
+        assertEquals(0L, one.playedAtEpochMs)
+        val two = database.episodeDao().getEpisode(ep2)!!
+        assertFalse(two.isPlayed)
+        assertEquals(0L, two.positionMs)
+
+        val actions = database.pendingActionDao().getAllActions().associateBy { it.episodeAudioUrl }
+        assertEquals(2, actions.size)
+        val resumed = actions.getValue(one.audioUrl)
+        assertEquals("play", resumed.action)
+        assertEquals(600, resumed.positionSec)
+        assertEquals("new", actions.getValue(two.audioUrl).action)
     }
 }

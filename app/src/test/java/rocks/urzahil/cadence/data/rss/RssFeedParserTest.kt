@@ -176,4 +176,93 @@ class RssFeedParserTest {
         assertFalse(html.contains("<"))
         assertFalse(html.contains("\n\n\n"))
     }
+
+    @Test
+    fun acceptsHttpsNamespaceDeclarations() {
+        val feed = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <rss version="2.0" xmlns:itunes="https://www.itunes.com/dtds/podcast-1.0.dtd">
+              <channel>
+                <title>Secure Show</title>
+                <itunes:image href="https://example.com/art.jpg" />
+                <item>
+                  <guid>a</guid>
+                  <title>A</title>
+                  <itunes:duration>10:00</itunes:duration>
+                  <enclosure url="https://cdn.example.com/a.mp3" type="audio/mpeg" />
+                </item>
+              </channel>
+            </rss>
+        """.trimIndent()
+
+        val parsed = RssFeedParser().parse("https://example.com/feed.xml", feed.byteInputStream())
+
+        assertEquals("https://example.com/art.jpg", parsed.podcast.artworkUrl)
+        assertEquals(600_000L, parsed.episodes.single().durationMs)
+    }
+
+    @Test
+    fun parsesAtomWithHttpsNamespace() {
+        val feed = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <feed xmlns="https://www.w3.org/2005/Atom">
+              <title>Atom Show</title>
+              <entry>
+                <id>e1</id>
+                <title>Entry</title>
+                <link rel="enclosure" href="https://cdn.example.com/e1.mp3" type="audio/mpeg" />
+              </entry>
+            </feed>
+        """.trimIndent()
+
+        val parsed = RssFeedParser().parse("https://example.com/atom.xml", feed.byteInputStream())
+
+        assertEquals("Atom Show", parsed.podcast.title)
+        assertEquals("https://cdn.example.com/e1.mp3", parsed.episodes.single().audioUrl)
+    }
+
+    @Test
+    fun parsesRss10RdfItems() {
+        val feed = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns="http://purl.org/rss/1.0/">
+              <channel rdf:about="https://example.com/">
+                <title>RDF Show</title>
+              </channel>
+              <item rdf:about="https://example.com/1">
+                <title>One</title>
+                <enclosure url="https://cdn.example.com/1.mp3" type="audio/mpeg" />
+              </item>
+            </rdf:RDF>
+        """.trimIndent()
+
+        val parsed = RssFeedParser().parse("https://example.com/rdf.xml", feed.byteInputStream())
+
+        assertEquals("RDF Show", parsed.podcast.title)
+        assertEquals("https://cdn.example.com/1.mp3", parsed.episodes.single().audioUrl)
+    }
+
+    @Test
+    fun acceptsOctetStreamEnclosuresOnlyForAudioFiles() {
+        val feed = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <rss version="2.0">
+              <channel>
+                <title>Show</title>
+                <item>
+                  <guid>audio</guid>
+                  <enclosure url="https://cdn.example.com/a.m4a?token=1" type="application/octet-stream" />
+                </item>
+                <item>
+                  <guid>pdf</guid>
+                  <enclosure url="https://cdn.example.com/notes.pdf" type="application/octet-stream" />
+                </item>
+              </channel>
+            </rss>
+        """.trimIndent()
+
+        val parsed = RssFeedParser().parse("https://example.com/feed.xml", feed.byteInputStream())
+
+        assertEquals(listOf("https://cdn.example.com/a.m4a?token=1"), parsed.episodes.map { it.audioUrl })
+    }
 }

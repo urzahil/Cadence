@@ -5,6 +5,7 @@ import android.content.Context
 import android.net.Uri
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
@@ -20,8 +21,12 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
@@ -65,6 +70,14 @@ class PlaybackController(
     private val _position = MutableStateFlow(PlaybackPosition())
     val position: StateFlow<PlaybackPosition> = _position.asStateFlow()
 
+    private val _errors = MutableSharedFlow<String>(
+        extraBufferCapacity = 4,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST
+    )
+
+    /** User-facing playback failures (stream unreachable, unsupported file, ...). */
+    val errors: SharedFlow<String> = _errors.asSharedFlow()
+
     private val currentGuid = MutableStateFlow<String?>(null)
 
     private var lastSavedPositionMs = 0L
@@ -90,6 +103,28 @@ class PlaybackController(
             _position.update { it.copy(durationMs = duration) }
             if (playbackState == Player.STATE_ENDED) {
                 persistCurrent(queueGPodderAction = true, force = true)
+            }
+        }
+
+        override fun onPlayerError(error: PlaybackException) {
+            _state.update { it.copy(isBuffering = false) }
+            // Pressing play again retries: the session prepares an idle player before playing.
+            _errors.tryEmit(describePlaybackError(error))
+        }
+
+        // Seeks from the notification, lock screen or a headset while paused don't run the
+        // ticker, so keep the shown and saved position in step here.
+        override fun onPositionDiscontinuity(
+            oldPosition: Player.PositionInfo,
+            newPosition: Player.PositionInfo,
+            reason: Int
+        ) {
+            if (reason != Player.DISCONTINUITY_REASON_SEEK) return
+            val pos = newPosition.positionMs.coerceAtLeast(0L)
+            _position.update { it.copy(positionMs = pos) }
+            if (mediaController?.isPlaying != true) {
+                persistCurrent(queueGPodderAction = false, overridePositionMs = pos)
+                sessionStartMs = pos
             }
         }
     }
@@ -122,9 +157,35 @@ class PlaybackController(
                 .collect { live ->
                     if (live != null && live.episode.guid == currentGuid.value) {
                         _state.update { it.copy(currentEpisode = live) }
+                        if (_state.value.isOfflinePlayback && live.episode.downloadState != DownloadState.DOWNLOADED) {
+                            switchToStream(live)
+                        }
                     }
                 }
         }
+    }
+
+    /**
+     * The download of the offline episode being played was deleted (by the user, "Clear all
+     * downloads", unsubscribing or the played-download cleanup). Carry on from the same
+     * position over the network instead of reading a file that is gone.
+     */
+    private fun switchToStream(item: EpisodeWithPodcast) {
+        _state.update { it.copy(isOfflinePlayback = false) }
+        val controller = mediaController ?: return
+        if (controller.currentMediaItem?.mediaId != item.episode.guid) return
+        val current = controller.currentMediaItem ?: return
+        if (item.episode.audioUrl.isBlank()) {
+            stopAndClear()
+            return
+        }
+        val position = controller.currentPosition.coerceAtLeast(0L)
+        val wasPlaying = controller.playWhenReady
+        val streamItem = current.buildUpon().setUri(Uri.parse(item.episode.audioUrl)).build()
+        controller.setMediaItem(streamItem, position)
+        controller.prepare()
+        controller.playWhenReady = wasPlaying
+        _state.update { it.copy(isBuffering = wasPlaying) }
     }
 
     /** Starts connecting to the playback service; safe to call repeatedly. */
@@ -168,7 +229,12 @@ class PlaybackController(
                 )
             }
 
-            val fresh = repository.getEpisodeWithPodcast(item.episode.guid) ?: item
+            var fresh = repository.getEpisodeWithPodcast(item.episode.guid) ?: item
+            if (fresh.episode.isPlayed) {
+                // Listening again: unplayed, so progress shows and is kept while it plays.
+                repository.setEpisodePlayed(fresh.episode.guid, isPlayed = false)
+                fresh = repository.getEpisodeWithPodcast(fresh.episode.guid) ?: fresh
+            }
             val episode = fresh.episode
             val localFile = episode.localFilePath?.let { File(it) }
             val useLocal = episode.downloadState == DownloadState.DOWNLOADED && localFile?.exists() == true
@@ -245,11 +311,12 @@ class PlaybackController(
     fun stopAndClear() {
         stopPositionTicker()
         persistCurrent(queueGPodderAction = true)
+        // Cleared first, so the onIsPlayingChanged(false) that stop() triggers doesn't save again.
+        currentGuid.value = null
         mediaController?.let { controller ->
             controller.stop()
             controller.clearMediaItems()
         }
-        currentGuid.value = null
         // Keep the user's chosen speed across episodes.
         _state.value = PlaybackUiState(playbackSpeed = _state.value.playbackSpeed)
         _position.value = PlaybackPosition()
@@ -260,6 +327,23 @@ class PlaybackController(
         mediaController?.setPlaybackSpeed(clamped)
         _state.update { it.copy(playbackSpeed = clamped) }
         scope.launch { repository.syncPreferences.setPlaybackSpeed(clamped) }
+    }
+
+    private fun describePlaybackError(error: PlaybackException): String = when (error.errorCode) {
+        PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
+        PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ->
+            "Couldn't reach the episode's server. Check your connection and press play to retry."
+        PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS,
+        PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND ->
+            "The episode's audio file isn't available. Press play to retry."
+        PlaybackException.ERROR_CODE_IO_CLEARTEXT_NOT_PERMITTED ->
+            "This episode can't be streamed over an unencrypted connection."
+        PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED,
+        PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED,
+        PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED,
+        PlaybackException.ERROR_CODE_DECODER_INIT_FAILED ->
+            "This episode's audio format can't be played."
+        else -> "Playback failed (${error.errorCodeName}). Press play to retry."
     }
 
     private fun onControllerDisconnected(controller: MediaController) {

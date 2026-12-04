@@ -18,6 +18,7 @@ import rocks.urzahil.cadence.data.local.PendingGPodderActionEntity
 import rocks.urzahil.cadence.data.local.PendingSubscriptionChangeEntity
 import rocks.urzahil.cadence.data.local.PodcastEntity
 import rocks.urzahil.cadence.data.local.episodeKey
+import rocks.urzahil.cadence.data.network.executeCancellable
 import rocks.urzahil.cadence.data.opml.OpmlManager
 import rocks.urzahil.cadence.data.preferences.GPodderConfig
 import rocks.urzahil.cadence.data.preferences.SyncPreferences
@@ -50,6 +51,14 @@ data class RefreshSummary(
 )
 
 data class OpmlImportResult(val imported: Int, val failed: Int)
+
+/** An episode's played state and progress, captured so an Undo can put it back exactly. */
+data class EpisodePlayState(
+    val guid: String,
+    val isPlayed: Boolean,
+    val positionMs: Long,
+    val playedAtEpochMs: Long
+)
 
 class PodcastRepository(
     private val context: Context,
@@ -219,6 +228,53 @@ class PodcastRepository(
         }
     }
 
+    /** Reads the current played state and progress of [guids], for [restorePlayStates]. */
+    suspend fun getPlayStates(guids: Collection<String>): List<EpisodePlayState> = withContext(ioDispatcher) {
+        guids.distinct().chunked(SQL_IN_CHUNK_SIZE).flatMap { chunk ->
+            episodeDao.getEpisodes(chunk).map {
+                EpisodePlayState(it.guid, it.isPlayed, it.positionMs, it.playedAtEpochMs)
+            }
+        }
+    }
+
+    /**
+     * Undo for [setEpisodesPlayed]: restores played flag, position and played time, and tells
+     * gPodder the restored state, replacing the action the original change queued.
+     */
+    suspend fun restorePlayStates(states: Collection<EpisodePlayState>) = withContext(ioDispatcher) {
+        if (states.isEmpty()) return@withContext
+        val queueGPodderActions = isGPodderConfigured()
+        val timestampIso = GPodderTime.format(Instant.now())
+        database.withTransaction {
+            states.forEach { state ->
+                episodeDao.restorePlayState(state.guid, state.isPlayed, state.positionMs, state.playedAtEpochMs)
+            }
+            if (queueGPodderActions) {
+                val byGuid = states.associateBy { it.guid }
+                val actions = byGuid.keys.toList().chunked(SQL_IN_CHUNK_SIZE).flatMap { chunk ->
+                    episodeDao.getEpisodes(chunk).mapNotNull { episode ->
+                        val state = byGuid.getValue(episode.guid)
+                        if (!state.isPlayed && state.positionMs > 0L) {
+                            val totalSec = TimeUnit.MILLISECONDS.toSeconds(episode.durationMs).toInt().takeIf { it > 0 }
+                            PendingGPodderActionEntity(
+                                podcastFeedUrl = episode.podcastFeedUrl,
+                                episodeAudioUrl = episode.audioUrl,
+                                action = "play",
+                                timestampIso = timestampIso,
+                                startedSec = 0,
+                                positionSec = TimeUnit.MILLISECONDS.toSeconds(state.positionMs).toInt(),
+                                totalSec = totalSec
+                            )
+                        } else {
+                            playedStateAction(episode, state.isPlayed, timestampIso)
+                        }
+                    }
+                }
+                pendingActionDao.replaceActionsForEpisodes(actions)
+            }
+        }
+    }
+
     private fun playedStateAction(
         episode: EpisodeEntity,
         isPlayed: Boolean,
@@ -302,8 +358,10 @@ class PodcastRepository(
             null
         }
 
-        // 2. Refresh every subscribed feed.
-        val subscribed = podcastDao.getSubscribedPodcasts()
+        // 2. Refresh every subscribed feed, except those step 1 has just subscribed to and fetched.
+        val justAdded = subscriptionSync?.addedFeeds.orEmpty()
+        val subscribed = podcastDao.getSubscribedPodcasts().filter { it.feedUrl !in justAdded }
+        val autoDownloadCutoffMs = System.currentTimeMillis() - AUTO_DOWNLOAD_MAX_AGE_MS
         val playbackPrefs = syncPreferences.getPlaybackPreferences()
         val autoDownloadNew = playbackPrefs.autoDownloadNewEpisodes &&
             (!playbackPrefs.autoDownloadUnmeteredOnly || isOnUnmeteredNetwork())
@@ -321,8 +379,15 @@ class PodcastRepository(
                     upsertEpisodesPreservingLocalState(parsed.episodes)
                 }
                 if (autoDownloadNew) {
+                    // Only recent ones, and only a few: when a show moves hosts and its GUIDs
+                    // change, its whole back catalogue looks "new" and must not all download.
                     newEpisodes
-                        .filter { !it.isPlayed && it.audioUrl.isNotBlank() }
+                        .filter {
+                            !it.isPlayed && it.audioUrl.isNotBlank() &&
+                                it.publishedAtEpochMs >= autoDownloadCutoffMs
+                        }
+                        .sortedByDescending { it.publishedAtEpochMs }
+                        .take(AUTO_DOWNLOAD_MAX_PER_FEED)
                         .forEach { downloadEpisode(it) }
                 }
             }
@@ -379,8 +444,13 @@ class PodcastRepository(
      * @property cursor the subscription cursor to store once the whole sync succeeds. It stays at
      *   the previous value when a remote change couldn't be applied, so the next sync fetches it again.
      * @property failedFeeds feeds whose remote change couldn't be applied locally.
+     * @property addedFeeds feeds subscribed to (and so already fetched) by this sync.
      */
-    private data class SubscriptionSyncResult(val cursor: Long, val failedFeeds: Set<String>)
+    private data class SubscriptionSyncResult(
+        val cursor: Long,
+        val failedFeeds: Set<String>,
+        val addedFeeds: Set<String>
+    )
 
     private suspend fun syncSubscriptions(config: GPodderConfig): SubscriptionSyncResult {
         gPodderClient.login(config)
@@ -428,7 +498,8 @@ class PodcastRepository(
         // Re-fetching from the old cursor is safe: changes that were applied, and our own
         // uploads, are filtered out above because they already match the local library.
         val cursor = if (failedFeeds.isEmpty()) latestSubTimestamp else config.lastSubscriptionSyncSec
-        return SubscriptionSyncResult(cursor, failedFeeds)
+        val addedFeeds = addResults.mapNotNullTo(HashSet()) { it.getOrNull()?.feedUrl }
+        return SubscriptionSyncResult(cursor, failedFeeds, addedFeeds)
     }
 
     /**
@@ -594,13 +665,9 @@ class PodcastRepository(
 
     private suspend fun isGPodderConfigured(): Boolean = syncPreferences.getGPodderConfig().isConfigured
 
-    private fun fetchAndParseFeed(feedUrl: String): ParsedFeed =
-        okHttpClient.newCall(
-            Request.Builder()
-                .url(feedUrl)
-                .header("User-Agent", "Cadence-Podcast/1.0 (Android)")
-                .build()
-        ).execute().use { response ->
+    // The shared client adds the User-Agent (see UserAgentInterceptor).
+    private suspend fun fetchAndParseFeed(feedUrl: String): ParsedFeed =
+        okHttpClient.newCall(Request.Builder().url(feedUrl).build()).executeCancellable { response ->
             if (!response.isSuccessful) {
                 throw IllegalStateException("Feed returned HTTP ${response.code}")
             }
@@ -655,6 +722,12 @@ class PodcastRepository(
 
         /** Up Next includes episodes published up to this long before the subscription date. */
         val UP_NEXT_BACKFILL_MS: Long = TimeUnit.DAYS.toMillis(30)
+
+        /** Auto-download skips "new" episodes published longer ago than this. */
+        val AUTO_DOWNLOAD_MAX_AGE_MS: Long = TimeUnit.DAYS.toMillis(30)
+
+        /** At most this many episodes of one show are auto-downloaded per refresh. */
+        const val AUTO_DOWNLOAD_MAX_PER_FEED = 5
     }
 }
 

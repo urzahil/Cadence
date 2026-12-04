@@ -30,6 +30,9 @@ object PlainTextCredentialCipher : CredentialCipher {
  */
 class KeystoreCredentialCipher : CredentialCipher {
 
+    /** Loaded once: every Keystore lookup is IPC to the keystore daemon. */
+    @Volatile private var cachedKey: SecretKey? = null
+
     override fun encrypt(plainText: String): String {
         if (plainText.isEmpty()) return ""
         val cipher = Cipher.getInstance(TRANSFORMATION)
@@ -51,7 +54,17 @@ class KeystoreCredentialCipher : CredentialCipher {
         }.getOrNull()
     }
 
+    /**
+     * Synchronized so two first-run callers can't each generate a key under the same alias,
+     * the second replacing the key the first one already encrypted with.
+     */
+    @Synchronized
     private fun getOrCreateKey(): SecretKey {
+        cachedKey?.let { return it }
+        return loadOrCreateKey().also { cachedKey = it }
+    }
+
+    private fun loadOrCreateKey(): SecretKey {
         val keyStore = KeyStore.getInstance(KEYSTORE).apply { load(null) }
         (keyStore.getEntry(KEY_ALIAS, null) as? KeyStore.SecretKeyEntry)?.let { return it.secretKey }
         val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE)

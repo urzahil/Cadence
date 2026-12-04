@@ -6,12 +6,17 @@ import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.ForwardingPlayer
+import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
 import rocks.urzahil.cadence.CadenceApplication
 import rocks.urzahil.cadence.MainActivity
+import rocks.urzahil.cadence.data.network.CADENCE_USER_AGENT
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -34,6 +39,10 @@ class PlaybackService : MediaSessionService() {
     @Volatile private var seekBackMs = 30_000L
     @Volatile private var seekForwardMs = 10_000L
 
+    // Listeners registered on the forwarding player (the media session among them), told when
+    // the skip intervals change so the notification and lock screen pick them up at once.
+    private val playerListeners = mutableListOf<Player.Listener>()
+
     override fun onCreate() {
         super.onCreate()
 
@@ -42,12 +51,33 @@ class PlaybackService : MediaSessionService() {
             .setContentType(C.AUDIO_CONTENT_TYPE_SPEECH)
             .build()
 
+        // Many podcast hosts and tracking prefixes redirect http:// enclosures to https://.
+        // The default HTTP data source refuses redirects that change protocol, which made those
+        // episodes download fine (OkHttp follows them) but fail to stream.
+        val httpDataSourceFactory = DefaultHttpDataSource.Factory()
+            .setAllowCrossProtocolRedirects(true)
+            .setUserAgent(CADENCE_USER_AGENT)
+        val dataSourceFactory = DefaultDataSource.Factory(this, httpDataSourceFactory)
+
         val exoPlayer = ExoPlayer.Builder(this)
+            .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
             .setAudioAttributes(audioAttributes, true)
             .setHandleAudioBecomingNoisy(true)
+            // Keeps Wi-Fi and the CPU awake while streaming with the screen off.
+            .setWakeMode(C.WAKE_MODE_NETWORK)
             .build()
 
         val player = object : ForwardingPlayer(exoPlayer) {
+            override fun addListener(listener: Player.Listener) {
+                super.addListener(listener)
+                playerListeners += listener
+            }
+
+            override fun removeListener(listener: Player.Listener) {
+                super.removeListener(listener)
+                playerListeners -= listener
+            }
+
             override fun getSeekBackIncrement(): Long = seekBackMs
             override fun getSeekForwardIncrement(): Long = seekForwardMs
 
@@ -64,8 +94,17 @@ class PlaybackService : MediaSessionService() {
 
         serviceScope.launch {
             (application as CadenceApplication).container.syncPreferences.playbackPreferences.collect { prefs ->
-                seekBackMs = prefs.skipBackwardSec * 1000L
-                seekForwardMs = prefs.skipForwardSec * 1000L
+                val back = prefs.skipBackwardSec * 1000L
+                val forward = prefs.skipForwardSec * 1000L
+                val backChanged = back != seekBackMs
+                val forwardChanged = forward != seekForwardMs
+                seekBackMs = back
+                seekForwardMs = forward
+                // Collected on the main thread, which is the player's application thread.
+                playerListeners.toList().forEach { listener ->
+                    if (backChanged) listener.onSeekBackIncrementChanged(back)
+                    if (forwardChanged) listener.onSeekForwardIncrementChanged(forward)
+                }
             }
         }
 

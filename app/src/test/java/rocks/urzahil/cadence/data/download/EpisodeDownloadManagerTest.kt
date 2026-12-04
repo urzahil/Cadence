@@ -178,6 +178,28 @@ class EpisodeDownloadManagerTest {
         assertTrue(downloadDir.listFiles()!!.isEmpty())
     }
 
+    // Regression: without a Content-Length the chip sat at "Downloading 0%" for the whole transfer.
+    @Test
+    fun unknownSizeDownloadReportsIndeterminateProgressAndBytes() = runBlocking {
+        server.enqueue(
+            MockResponse()
+                .setChunkedBody(Buffer().write(ByteArray(3 * 1024 * 1024)), 64 * 1024)
+                .throttleBody(256 * 1024, 50, TimeUnit.MILLISECONDS)
+        )
+        val episode = insertEpisode("chunked")
+
+        manager.downloadEpisode(episode)
+        awaitCondition {
+            state(episode.guid).let {
+                it.downloadProgress == EpisodeDownloadManager.INDETERMINATE_PROGRESS && it.fileSizeBytes > 0L
+            }
+        }
+        awaitCondition { state(episode.guid).downloadState == DownloadState.DOWNLOADED }
+
+        assertEquals(1f, state(episode.guid).downloadProgress)
+        assertEquals(3L * 1024 * 1024, state(episode.guid).fileSizeBytes)
+    }
+
     @Test
     fun startingTheSameDownloadTwiceRunsItOnce() = runBlocking {
         server.enqueue(

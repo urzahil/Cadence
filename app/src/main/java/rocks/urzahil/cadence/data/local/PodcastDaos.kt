@@ -160,6 +160,18 @@ interface EpisodeDao {
         playedAtEpochMs: Long = System.currentTimeMillis()
     )
 
+    /** Puts back exactly the played state an Undo captured, position included. */
+    @Query(
+        """
+        UPDATE episodes
+        SET isPlayed = :isPlayed,
+            positionMs = :positionMs,
+            playedAtEpochMs = :playedAtEpochMs
+        WHERE guid = :guid
+        """
+    )
+    suspend fun restorePlayState(guid: String, isPlayed: Boolean, positionMs: Long, playedAtEpochMs: Long)
+
     /** Bulk form of [setPlayed]: one statement for many episodes. Callers chunk large lists. */
     @Query(
         """
