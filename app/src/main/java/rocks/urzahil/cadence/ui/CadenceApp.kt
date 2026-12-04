@@ -262,7 +262,6 @@ fun CadenceApp(viewModel: MainViewModel) {
                 SettingsScreen(
                     gPodderConfig = gPodderConfig,
                     playbackPreferences = playbackPreferences,
-                    lastFeedRefreshEpochMs = lastRefreshEpochMs,
                     downloadedBytes = downloadedBytes,
                     isRefreshing = isRefreshing,
                     isBusy = isBusy,

@@ -66,7 +66,6 @@ import rocks.urzahil.cadence.ui.util.FormatUtils
 fun SettingsScreen(
     gPodderConfig: GPodderConfig,
     playbackPreferences: PlaybackPreferences,
-    lastFeedRefreshEpochMs: Long,
     downloadedBytes: Long,
     isRefreshing: Boolean,
     isBusy: Boolean,

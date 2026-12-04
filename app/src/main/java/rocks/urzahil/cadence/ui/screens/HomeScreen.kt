@@ -190,7 +190,6 @@ fun HomeScreen(
                                 onDeleteDownloadClick = { onDeleteDownload(item.episode) },
                                 onTogglePlayedClick = { onTogglePlayed(item.episode) },
                                 onOpenPodcastClick = { onOpenPodcast(item.podcast.feedUrl) },
-                                compact = true,
                                 modifier = Modifier.animateItem()
                             )
                         }
