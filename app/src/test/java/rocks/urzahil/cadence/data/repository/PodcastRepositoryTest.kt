@@ -17,6 +17,9 @@ import rocks.urzahil.cadence.data.rss.RssFeedParser
 import rocks.urzahil.cadence.testutil.TestFeeds
 import rocks.urzahil.cadence.testutil.inMemoryDatabase
 import rocks.urzahil.cadence.testutil.testSyncPreferences
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
@@ -46,6 +49,7 @@ import java.io.ByteArrayInputStream
 import java.time.Instant
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicInteger
 
 @RunWith(RobolectricTestRunner::class)
 class PodcastRepositoryTest {
@@ -354,6 +358,130 @@ class PodcastRepositoryTest {
         assertTrue(database.pendingActionDao().getAllActions().isEmpty())
         assertTrue(database.pendingActionDao().getSubscriptionChanges().isEmpty())
         assertFalse(prefs.getGPodderConfig().isConfigured)
+    }
+
+    private fun serveGPodder(
+        subscriptionDelta: () -> MockResponse = { json("""{"add": [], "remove": [], "timestamp": 100}""") },
+        episodeActions: () -> MockResponse = { json("""{"timestamp": 200, "actions": []}""") }
+    ) {
+        routes["POST /api/2/auth/user/login.json"] = { MockResponse() }
+        routes["GET /api/2/subscriptions/user/phone-1.json"] = subscriptionDelta
+        routes["POST /api/2/subscriptions/user/phone-1.json"] = { json("""{"timestamp": 101, "update_urls": []}""") }
+        routes["GET /api/2/episodes/user.json"] = episodeActions
+        routes["POST /api/2/episodes/user.json"] = { json("""{"timestamp": 201}""") }
+    }
+
+    // Regression: a remote subscription whose feed failed to load was dropped, and the cursor
+    // moved past it, so it was never fetched again.
+    @Test
+    fun failedRemoteSubscriptionIsRetriedOnNextSync() = runBlocking {
+        prefs.saveGPodderCredentials(url("/"), "user", "secret", "phone-1")
+        val remoteFeed = url("/remote.xml")
+        serveGPodder(subscriptionDelta = { json("""{"add": ["$remoteFeed"], "remove": [], "timestamp": 100}""") })
+        routes["GET /remote.xml"] = { MockResponse().setResponseCode(503) }
+
+        val first = repository.refreshAll()
+
+        assertTrue(first.gPodderError!!.contains("retrying"))
+        assertNull(database.podcastDao().getPodcast(remoteFeed))
+        assertEquals(0L, prefs.getGPodderConfig().lastSubscriptionSyncSec)
+
+        serveFeed("/remote.xml", "Remote", twoEpisodes)
+        val second = repository.refreshAll()
+
+        assertNull(second.gPodderError)
+        assertTrue(database.podcastDao().getPodcast(remoteFeed)!!.isSubscribed)
+        assertEquals(100L, prefs.getGPodderConfig().lastSubscriptionSyncSec)
+    }
+
+    // Regression: gPodder ran before the feed refresh, so an action for a newly published
+    // episode found no local episode and was skipped while the cursor moved past it.
+    @Test
+    fun remoteActionForNewlyPublishedEpisodeIsApplied() = runBlocking {
+        serveFeed("/feed.xml", "Show", twoEpisodes.take(1))
+        val feedUrl = url("/feed.xml")
+        repository.subscribeToFeed(feedUrl)
+        prefs.saveGPodderCredentials(url("/"), "user", "secret", "phone-1")
+        serveFeed("/feed.xml", "Show", twoEpisodes)
+        val ep2Audio = url("/two.mp3")
+        serveGPodder(episodeActions = {
+            json(
+                """{"timestamp": 200, "actions": [
+                  {"podcast": "$feedUrl", "episode": "$ep2Audio", "action": "play", "timestamp": "2026-12-01T00:00:00", "started": 0, "position": 90, "total": 3600}
+                ]}"""
+            )
+        })
+
+        val summary = repository.refreshAll()
+
+        assertTrue(summary.gPodderSynced)
+        assertEquals(90_000L, database.episodeDao().getEpisode(episodeKey(feedUrl, "ep-2"))!!.positionMs)
+        assertEquals(200L, prefs.getGPodderConfig().lastEpisodeSyncSec)
+    }
+
+    @Test
+    fun episodeCursorIsHeldWhenTheActionsFeedFailedToRefresh() = runBlocking {
+        serveFeed("/feed.xml", "Show", twoEpisodes.take(1))
+        val feedUrl = url("/feed.xml")
+        repository.subscribeToFeed(feedUrl)
+        prefs.saveGPodderCredentials(url("/"), "user", "secret", "phone-1")
+        routes["GET /feed.xml"] = { MockResponse().setResponseCode(503) }
+        val ep2Audio = url("/two.mp3")
+        val actions = """{"timestamp": 200, "actions": [
+              {"podcast": "$feedUrl", "episode": "$ep2Audio", "action": "play", "timestamp": "2026-12-01T00:00:00", "started": 0, "position": 90, "total": 3600}
+            ]}"""
+        serveGPodder(episodeActions = { json(actions) })
+
+        repository.refreshAll()
+
+        assertEquals(0L, prefs.getGPodderConfig().lastEpisodeSyncSec)
+
+        // Once the feed loads, the same action is fetched again and applied.
+        serveFeed("/feed.xml", "Show", twoEpisodes)
+        repository.refreshAll()
+
+        assertEquals(90_000L, database.episodeDao().getEpisode(episodeKey(feedUrl, "ep-2"))!!.positionMs)
+        assertEquals(200L, prefs.getGPodderConfig().lastEpisodeSyncSec)
+    }
+
+    @Test
+    fun unknownEpisodeFromAHealthyFeedDoesNotHoldTheCursor() = runBlocking {
+        serveFeed("/feed.xml", "Show", twoEpisodes)
+        val feedUrl = url("/feed.xml")
+        repository.subscribeToFeed(feedUrl)
+        prefs.saveGPodderCredentials(url("/"), "user", "secret", "phone-1")
+        serveGPodder(episodeActions = {
+            json(
+                """{"timestamp": 200, "actions": [
+                  {"podcast": "$feedUrl", "episode": "${url("/gone.mp3")}", "action": "play", "timestamp": "2026-12-01T00:00:00", "started": 0, "position": 90, "total": 3600}
+                ]}"""
+            )
+        })
+
+        repository.refreshAll()
+
+        assertEquals(200L, prefs.getGPodderConfig().lastEpisodeSyncSec)
+    }
+
+    @Test
+    fun concurrentRefreshesDoNotOverlap() = runBlocking {
+        serveFeed("/feed.xml", "Show", twoEpisodes)
+        repository.subscribeToFeed(url("/feed.xml"))
+        prefs.saveGPodderCredentials(url("/"), "user", "secret", "phone-1")
+        val inFlight = AtomicInteger()
+        val maxInFlight = AtomicInteger()
+        serveGPodder(subscriptionDelta = {
+            maxInFlight.accumulateAndGet(inFlight.incrementAndGet()) { a, b -> maxOf(a, b) }
+            Thread.sleep(200)
+            inFlight.decrementAndGet()
+            json("""{"add": [], "remove": [], "timestamp": 100}""")
+        })
+
+        val summaries = (1..3).map { async(Dispatchers.IO) { repository.refreshAll() } }.awaitAll()
+
+        assertTrue(summaries.all { it.gPodderSynced })
+        assertEquals(1, maxInFlight.get())
+        assertEquals(3, requests.count { it.method == "GET" && it.path!!.startsWith("/api/2/subscriptions") })
     }
 
     @Test
