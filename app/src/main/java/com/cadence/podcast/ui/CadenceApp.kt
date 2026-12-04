@@ -9,7 +9,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Headphones
 import androidx.compose.material.icons.rounded.Podcasts
-import androidx.compose.material.icons.rounded.Sync
+import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -50,7 +50,7 @@ private enum class TopDestination(
 ) {
     HOME("home", "Up Next", Icons.Rounded.Headphones),
     LIBRARY("library", "Shows", Icons.Rounded.Podcasts),
-    SETTINGS("settings", "Sync", Icons.Rounded.Sync)
+    SETTINGS("settings", "Settings", Icons.Rounded.Settings)
 }
 
 @Composable
@@ -61,12 +61,14 @@ fun CadenceApp(viewModel: MainViewModel) {
     val context = LocalContext.current
 
     val episodes by viewModel.filteredEpisodes.collectAsStateWithLifecycle()
+    val allEpisodes by viewModel.allEpisodes.collectAsStateWithLifecycle()
     val selectedFilter by viewModel.selectedFilter.collectAsStateWithLifecycle()
     val podcasts by viewModel.podcasts.collectAsStateWithLifecycle()
     val isRefreshing by viewModel.isRefreshing.collectAsStateWithLifecycle()
     val isBusy by viewModel.isBusy.collectAsStateWithLifecycle()
     val playbackState by viewModel.playbackState.collectAsStateWithLifecycle()
     val gPodderConfig by viewModel.gPodderConfig.collectAsStateWithLifecycle()
+    val playbackPreferences by viewModel.playbackPreferences.collectAsStateWithLifecycle()
     val lastRefreshEpochMs by viewModel.lastFeedRefreshEpochMs.collectAsStateWithLifecycle()
     val downloadedBytes by viewModel.downloadedBytes.collectAsStateWithLifecycle()
 
@@ -118,7 +120,11 @@ fun CadenceApp(viewModel: MainViewModel) {
                     MiniPlayerBar(
                         playbackState = playbackState,
                         onTogglePlayPause = { viewModel.playbackController.togglePlayPause() },
-                        onOpenNowPlaying = { showNowPlaying = true }
+                        onOpenNowPlaying = { showNowPlaying = true },
+                        onDismiss = {
+                            showNowPlaying = false
+                            viewModel.playbackController.stopAndClear()
+                        }
                     )
                 }
                 NavigationBar {
@@ -198,10 +204,17 @@ fun CadenceApp(viewModel: MainViewModel) {
             composable(TopDestination.SETTINGS.route) {
                 SettingsScreen(
                     gPodderConfig = gPodderConfig,
+                    playbackPreferences = playbackPreferences,
                     lastFeedRefreshEpochMs = lastRefreshEpochMs,
                     downloadedBytes = downloadedBytes,
                     isRefreshing = isRefreshing,
                     isBusy = isBusy,
+                    onSetSkipBackward = viewModel::setSkipBackwardSec,
+                    onSetSkipForward = viewModel::setSkipForwardSec,
+                    onSetAutoDownloadNewEpisodes = viewModel::setAutoDownloadNewEpisodes,
+                    onSetAutoDownloadWifiOnly = viewModel::setAutoDownloadWifiOnly,
+                    onSetAutoDeletePlayedDownloads = viewModel::setAutoDeletePlayedDownloads,
+                    onSetAutoDeletePlayedHours = viewModel::setAutoDeletePlayedHours,
                     onConnectGPodder = viewModel::connectGPodder,
                     onDisconnectGPodder = viewModel::disconnectGPodder,
                     onSyncNow = { viewModel.refreshAll(isStartup = false) },
@@ -238,22 +251,30 @@ fun CadenceApp(viewModel: MainViewModel) {
                     onDownloadEpisode = viewModel::downloadEpisode,
                     onCancelDownload = viewModel::cancelDownload,
                     onDeleteDownload = viewModel::deleteDownload,
-                    onTogglePlayed = viewModel::togglePlayed
+                    onTogglePlayed = viewModel::togglePlayed,
+                    onMarkEpisodesRead = { selected ->
+                        viewModel.markEpisodesPlayed(selected, isPlayed = true)
+                    }
                 )
             }
         }
     }
 
     if (showNowPlaying && playbackState.currentEpisode != null) {
+        val liveCurrent = allEpisodes.firstOrNull {
+            it.episode.guid == playbackState.currentEpisode?.episode?.guid
+        } ?: playbackState.currentEpisode
         NowPlayingSheet(
-            playbackState = playbackState,
+            playbackState = playbackState.copy(currentEpisode = liveCurrent),
+            skipBackwardSec = playbackPreferences.skipBackwardSec,
+            skipForwardSec = playbackPreferences.skipForwardSec,
             onDismiss = { showNowPlaying = false },
             onTogglePlayPause = { viewModel.playbackController.togglePlayPause() },
             onSeekTo = { viewModel.playbackController.seekTo(it) },
-            onSkipBackward = { viewModel.playbackController.skipBackward(15) },
-            onSkipForward = { viewModel.playbackController.skipForward(30) },
-            onSpeedSelected = { viewModel.playbackController.setPlaybackSpeed(it) },
+            onSkipBackward = { viewModel.playbackController.skipBackward(playbackPreferences.skipBackwardSec) },
+            onSkipForward = { viewModel.playbackController.skipForward(playbackPreferences.skipForwardSec) },
             onDownloadEpisode = viewModel::downloadEpisode,
+            onCancelDownload = viewModel::cancelDownload,
             onDeleteDownload = viewModel::deleteDownload
         )
     }

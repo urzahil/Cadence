@@ -76,7 +76,7 @@ interface EpisodeDao {
     suspend fun getEpisodeByAudioUrl(audioUrl: String): EpisodeEntity?
 
     @Insert(onConflict = OnConflictStrategy.IGNORE)
-    suspend fun insertIgnore(episodes: List<EpisodeEntity>)
+    suspend fun insertIgnore(episodes: List<EpisodeEntity>): List<Long>
 
     @Query(
         """
@@ -100,11 +100,42 @@ interface EpisodeDao {
         durationMs: Long
     )
 
-    @Query("UPDATE episodes SET positionMs = :positionMs, durationMs = CASE WHEN :durationMs > 0 THEN :durationMs ELSE durationMs END, isPlayed = :isPlayed WHERE guid = :guid")
-    suspend fun updatePlaybackProgress(guid: String, positionMs: Long, durationMs: Long, isPlayed: Boolean)
+    @Query(
+        """
+        UPDATE episodes
+        SET positionMs = :positionMs,
+            durationMs = CASE WHEN :durationMs > 0 THEN :durationMs ELSE durationMs END,
+            isPlayed = :isPlayed,
+            playedAtEpochMs = CASE
+                WHEN :isPlayed = 1 AND playedAtEpochMs = 0 THEN :playedAtEpochMs
+                WHEN :isPlayed = 0 THEN 0
+                ELSE playedAtEpochMs
+            END
+        WHERE guid = :guid
+        """
+    )
+    suspend fun updatePlaybackProgress(
+        guid: String,
+        positionMs: Long,
+        durationMs: Long,
+        isPlayed: Boolean,
+        playedAtEpochMs: Long = System.currentTimeMillis()
+    )
 
-    @Query("UPDATE episodes SET isPlayed = :isPlayed, positionMs = CASE WHEN :isPlayed = 1 THEN durationMs ELSE 0 END WHERE guid = :guid")
-    suspend fun setPlayed(guid: String, isPlayed: Boolean)
+    @Query(
+        """
+        UPDATE episodes
+        SET isPlayed = :isPlayed,
+            positionMs = CASE WHEN :isPlayed = 1 THEN durationMs ELSE 0 END,
+            playedAtEpochMs = CASE WHEN :isPlayed = 1 THEN :playedAtEpochMs ELSE 0 END
+        WHERE guid = :guid
+        """
+    )
+    suspend fun setPlayed(
+        guid: String,
+        isPlayed: Boolean,
+        playedAtEpochMs: Long = System.currentTimeMillis()
+    )
 
     @Query("UPDATE episodes SET downloadState = :state, downloadProgress = :progress, localFilePath = :localFilePath, fileSizeBytes = :fileSizeBytes WHERE guid = :guid")
     suspend fun updateDownloadState(

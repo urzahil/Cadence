@@ -132,7 +132,7 @@ private val CadenceShapes = Shapes(
 
 @Composable
 fun CadenceTheme(
-    darkTheme: Boolean = isSystemInDarkTheme(),
+    darkTheme: Boolean = true,
     dynamicColor: Boolean = true,
     content: @Composable () -> Unit
 ) {

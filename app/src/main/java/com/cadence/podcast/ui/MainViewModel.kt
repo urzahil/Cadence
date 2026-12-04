@@ -8,6 +8,7 @@ import com.cadence.podcast.data.local.EpisodeEntity
 import com.cadence.podcast.data.local.EpisodeWithPodcast
 import com.cadence.podcast.data.local.PodcastEntity
 import com.cadence.podcast.data.preferences.GPodderConfig
+import com.cadence.podcast.data.preferences.PlaybackPreferences
 import com.cadence.podcast.data.repository.PodcastRepository
 import com.cadence.podcast.playback.PlaybackController
 import com.cadence.podcast.playback.PlaybackUiState
@@ -26,7 +27,6 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 enum class EpisodeFilter(val label: String) {
     ALL("All"),
-    UNPLAYED("Unplayed"),
     DOWNLOADED("Downloaded")
 }
 
@@ -52,19 +52,27 @@ class MainViewModel(
     val podcasts: StateFlow<List<PodcastEntity>> = repository.observeSubscribedPodcasts()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
+    val allEpisodes: StateFlow<List<EpisodeWithPodcast>> = repository.observeRecentEpisodes()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
     val filteredEpisodes: StateFlow<List<EpisodeWithPodcast>> = combine(
-        repository.observeRecentEpisodes(),
+        allEpisodes,
         _selectedFilter
     ) { episodes, filter ->
+        val unplayedOnly = episodes
+            .filter { !it.episode.isPlayed }
+            .sortedBy { it.episode.publishedAtEpochMs }
         when (filter) {
-            EpisodeFilter.ALL -> episodes
-            EpisodeFilter.UNPLAYED -> episodes.filter { !it.episode.isPlayed }
-            EpisodeFilter.DOWNLOADED -> episodes.filter { it.episode.downloadState == DownloadState.DOWNLOADED }
+            EpisodeFilter.ALL -> unplayedOnly
+            EpisodeFilter.DOWNLOADED -> unplayedOnly.filter { it.episode.downloadState == DownloadState.DOWNLOADED }
         }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     val gPodderConfig: StateFlow<GPodderConfig> = repository.syncPreferences.gPodderConfig
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), GPodderConfig())
+
+    val playbackPreferences: StateFlow<PlaybackPreferences> = repository.syncPreferences.playbackPreferences
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), PlaybackPreferences())
 
     val lastFeedRefreshEpochMs: StateFlow<Long> = repository.syncPreferences.lastFeedRefreshEpochMs
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), 0L)
@@ -88,6 +96,46 @@ class MainViewModel(
 
     fun setFilter(filter: EpisodeFilter) {
         _selectedFilter.value = filter
+    }
+
+    fun setSkipBackwardSec(seconds: Int) {
+        viewModelScope.launch {
+            repository.syncPreferences.setSkipBackwardSec(seconds)
+        }
+    }
+
+    fun setSkipForwardSec(seconds: Int) {
+        viewModelScope.launch {
+            repository.syncPreferences.setSkipForwardSec(seconds)
+        }
+    }
+
+    fun setAutoDownloadNewEpisodes(enabled: Boolean) {
+        viewModelScope.launch {
+            repository.syncPreferences.setAutoDownloadNewEpisodes(enabled)
+        }
+    }
+
+    fun setAutoDownloadWifiOnly(enabled: Boolean) {
+        viewModelScope.launch {
+            repository.syncPreferences.setAutoDownloadWifiOnly(enabled)
+        }
+    }
+
+    fun setAutoDeletePlayedDownloads(enabled: Boolean) {
+        viewModelScope.launch {
+            repository.syncPreferences.setAutoDeletePlayedDownloads(enabled)
+            if (enabled) {
+                repository.cleanupOldPlayedDownloads()
+            }
+        }
+    }
+
+    fun setAutoDeletePlayedHours(hours: Int) {
+        viewModelScope.launch {
+            repository.syncPreferences.setAutoDeletePlayedHours(hours)
+            repository.cleanupOldPlayedDownloads()
+        }
     }
 
     fun observePodcast(feedUrl: String): Flow<PodcastEntity?> = repository.observePodcast(feedUrl)
@@ -194,6 +242,17 @@ class MainViewModel(
     fun togglePlayed(episode: EpisodeEntity) {
         viewModelScope.launch {
             repository.setEpisodePlayed(episode, !episode.isPlayed)
+        }
+    }
+
+    fun markEpisodesPlayed(episodes: List<EpisodeEntity>, isPlayed: Boolean) {
+        if (episodes.isEmpty()) return
+        viewModelScope.launch {
+            episodes.forEach { episode ->
+                repository.setEpisodePlayed(episode, isPlayed)
+            }
+            val label = if (isPlayed) "played" else "unplayed"
+            _messages.tryEmit("Marked ${episodes.size} episode(s) as $label")
         }
     }
 

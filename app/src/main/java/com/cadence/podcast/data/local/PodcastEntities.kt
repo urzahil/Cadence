@@ -56,6 +56,7 @@ data class EpisodeEntity(
     val durationMs: Long = 0L,
     val positionMs: Long = 0L,
     val isPlayed: Boolean = false,
+    val playedAtEpochMs: Long = 0L,
     val downloadState: DownloadState = DownloadState.NONE,
     val downloadProgress: Float = 0f,
     val localFilePath: String? = null,

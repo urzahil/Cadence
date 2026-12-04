@@ -1,5 +1,8 @@
 package com.cadence.podcast.data.repository
 
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import com.cadence.podcast.data.download.EpisodeDownloadManager
 import com.cadence.podcast.data.gpodder.EpisodeActionDto
 import com.cadence.podcast.data.gpodder.GPodderClient
@@ -33,6 +36,7 @@ data class RefreshSummary(
 )
 
 class PodcastRepository(
+    private val context: Context,
     private val database: CadenceDatabase,
     private val okHttpClient: OkHttpClient,
     private val rssFeedParser: RssFeedParser,
@@ -208,6 +212,9 @@ class PodcastRepository(
         }
 
         val subscribed = podcastDao.getSubscribedPodcasts()
+        val playbackPrefs = syncPreferences.getPlaybackPreferences()
+        val autoDownloadNew = playbackPrefs.autoDownloadNewEpisodes &&
+            (!playbackPrefs.autoDownloadWifiOnly || isOnWifi())
         var refreshed = 0
         var errors = 0
 
@@ -222,7 +229,14 @@ class PodcastRepository(
                                 isSubscribed = true
                             )
                         )
-                        upsertEpisodesPreservingLocalState(parsed.episodes)
+                        val newEpisodes = upsertEpisodesPreservingLocalState(parsed.episodes)
+                        if (autoDownloadNew) {
+                            newEpisodes.forEach { ep ->
+                                if (!ep.isPlayed && ep.audioUrl.isNotBlank()) {
+                                    downloadEpisode(ep)
+                                }
+                            }
+                        }
                     }
                 }
             }.awaitAll().forEach { result ->
@@ -231,6 +245,7 @@ class PodcastRepository(
         }
 
         syncPreferences.updateLastFeedRefresh(System.currentTimeMillis())
+        cleanupOldPlayedDownloads()
 
         RefreshSummary(
             feedsRefreshed = refreshed,
@@ -238,6 +253,20 @@ class PodcastRepository(
             gPodderSynced = gPodderSynced,
             gPodderError = gPodderError
         )
+    }
+
+    suspend fun cleanupOldPlayedDownloads() = withContext(Dispatchers.IO) {
+        val prefs = syncPreferences.getPlaybackPreferences()
+        if (!prefs.autoDeletePlayedDownloads) return@withContext
+        val cutoffEpochMs = System.currentTimeMillis() - prefs.autoDeletePlayedHours * 3_600_000L
+        episodeDao.getDownloadedEpisodes()
+            .filter { it.isPlayed }
+            .forEach { ep ->
+                val refTime = if (ep.playedAtEpochMs > 0L) ep.playedAtEpochMs else ep.publishedAtEpochMs
+                if (refTime <= cutoffEpochMs) {
+                    deleteDownload(ep)
+                }
+            }
     }
 
     private suspend fun syncWithGPodder(config: GPodderConfig) {
@@ -346,9 +375,12 @@ class PodcastRepository(
             rssFeedParser.parse(feedUrl, body.byteStream())
         }
 
-    private suspend fun upsertEpisodesPreservingLocalState(episodes: List<EpisodeEntity>) {
-        if (episodes.isEmpty()) return
-        episodeDao.insertIgnore(episodes)
+    private suspend fun upsertEpisodesPreservingLocalState(episodes: List<EpisodeEntity>): List<EpisodeEntity> {
+        if (episodes.isEmpty()) return emptyList()
+        val rowIds = episodeDao.insertIgnore(episodes)
+        val newlyInserted = episodes.filterIndexed { index, _ ->
+            rowIds.getOrNull(index)?.let { it != -1L } == true
+        }
         for (episode in episodes) {
             episodeDao.updateMetadata(
                 guid = episode.guid,
@@ -360,6 +392,14 @@ class PodcastRepository(
                 durationMs = episode.durationMs
             )
         }
+        return newlyInserted
+    }
+
+    private fun isOnWifi(): Boolean {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
+        val network = cm.activeNetwork ?: return false
+        val capabilities = cm.getNetworkCapabilities(network) ?: return false
+        return capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
     }
 
     private fun normalizeFeedUrl(raw: String): String {

@@ -165,15 +165,25 @@ class PlaybackController(
         persistProgress(queueGPodderAction = true)
     }
 
-    fun skipBackward(seconds: Int = 15) {
+    fun skipBackward(seconds: Int = 30) {
         val controller = mediaController ?: return
         seekTo((controller.currentPosition - seconds * 1000L).coerceAtLeast(0L))
     }
 
-    fun skipForward(seconds: Int = 30) {
+    fun skipForward(seconds: Int = 10) {
         val controller = mediaController ?: return
         val maxDuration = controller.duration.takeIf { it > 0L } ?: Long.MAX_VALUE
         seekTo((controller.currentPosition + seconds * 1000L).coerceAtMost(maxDuration))
+    }
+
+    fun stopAndClear() {
+        stopPositionTicker()
+        persistProgress(queueGPodderAction = true)
+        mediaController?.let { controller ->
+            controller.stop()
+            controller.clearMediaItems()
+        }
+        _state.value = PlaybackUiState()
     }
 
     fun setPlaybackSpeed(speed: Float) {

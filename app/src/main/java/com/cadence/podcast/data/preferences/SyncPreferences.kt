@@ -1,9 +1,9 @@
 package com.cadence.podcast.data.preferences
 
 import android.content.Context
-import android.os.Build
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
@@ -29,21 +29,18 @@ data class GPodderConfig(
         get() = serverUrl.isNotBlank() && username.isNotBlank() && password.isNotBlank()
 
     companion object {
-        fun defaultDeviceId(): String {
-            val sanitizedModel = (Build.MODEL ?: "android")
-                .lowercase()
-                .replace(Regex("[^a-z0-9-]"), "-")
-                .trim('-')
-                .ifBlank { "android" }
-            return "cadence-$sanitizedModel"
-        }
+        fun defaultDeviceId(): String = "cadence"
     }
 }
 
 data class PlaybackPreferences(
     val defaultSpeed: Float = 1.0f,
-    val skipBackwardSec: Int = 15,
-    val skipForwardSec: Int = 30
+    val skipBackwardSec: Int = 30,
+    val skipForwardSec: Int = 10,
+    val autoDownloadNewEpisodes: Boolean = false,
+    val autoDownloadWifiOnly: Boolean = true,
+    val autoDeletePlayedDownloads: Boolean = false,
+    val autoDeletePlayedHours: Int = 24
 )
 
 class SyncPreferences(private val context: Context) {
@@ -60,6 +57,10 @@ class SyncPreferences(private val context: Context) {
         val PLAYBACK_SPEED = floatPreferencesKey("playback_speed")
         val SKIP_BACKWARD_SEC = intPreferencesKey("skip_backward_sec")
         val SKIP_FORWARD_SEC = intPreferencesKey("skip_forward_sec")
+        val AUTO_DOWNLOAD_NEW_EPISODES = booleanPreferencesKey("auto_download_new_episodes")
+        val AUTO_DOWNLOAD_WIFI_ONLY = booleanPreferencesKey("auto_download_wifi_only")
+        val AUTO_DELETE_PLAYED_DOWNLOADS = booleanPreferencesKey("auto_delete_played_downloads")
+        val AUTO_DELETE_PLAYED_HOURS = intPreferencesKey("auto_delete_played_hours")
     }
 
     val gPodderConfig: Flow<GPodderConfig> = context.cadenceDataStore.data.map { prefs ->
@@ -81,12 +82,18 @@ class SyncPreferences(private val context: Context) {
     val playbackPreferences: Flow<PlaybackPreferences> = context.cadenceDataStore.data.map { prefs ->
         PlaybackPreferences(
             defaultSpeed = prefs[Keys.PLAYBACK_SPEED] ?: 1.0f,
-            skipBackwardSec = prefs[Keys.SKIP_BACKWARD_SEC] ?: 15,
-            skipForwardSec = prefs[Keys.SKIP_FORWARD_SEC] ?: 30
+            skipBackwardSec = prefs[Keys.SKIP_BACKWARD_SEC] ?: 30,
+            skipForwardSec = prefs[Keys.SKIP_FORWARD_SEC] ?: 10,
+            autoDownloadNewEpisodes = prefs[Keys.AUTO_DOWNLOAD_NEW_EPISODES] ?: false,
+            autoDownloadWifiOnly = prefs[Keys.AUTO_DOWNLOAD_WIFI_ONLY] ?: true,
+            autoDeletePlayedDownloads = prefs[Keys.AUTO_DELETE_PLAYED_DOWNLOADS] ?: false,
+            autoDeletePlayedHours = prefs[Keys.AUTO_DELETE_PLAYED_HOURS] ?: 24
         )
     }
 
     suspend fun getGPodderConfig(): GPodderConfig = gPodderConfig.first()
+
+    suspend fun getPlaybackPreferences(): PlaybackPreferences = playbackPreferences.first()
 
     suspend fun saveGPodderCredentials(
         serverUrl: String,
@@ -134,6 +141,42 @@ class SyncPreferences(private val context: Context) {
     suspend fun setPlaybackSpeed(speed: Float) {
         context.cadenceDataStore.edit { prefs ->
             prefs[Keys.PLAYBACK_SPEED] = speed.coerceIn(0.5f, 3.0f)
+        }
+    }
+
+    suspend fun setSkipBackwardSec(seconds: Int) {
+        context.cadenceDataStore.edit { prefs ->
+            prefs[Keys.SKIP_BACKWARD_SEC] = seconds.coerceIn(5, 120)
+        }
+    }
+
+    suspend fun setSkipForwardSec(seconds: Int) {
+        context.cadenceDataStore.edit { prefs ->
+            prefs[Keys.SKIP_FORWARD_SEC] = seconds.coerceIn(5, 120)
+        }
+    }
+
+    suspend fun setAutoDownloadNewEpisodes(enabled: Boolean) {
+        context.cadenceDataStore.edit { prefs ->
+            prefs[Keys.AUTO_DOWNLOAD_NEW_EPISODES] = enabled
+        }
+    }
+
+    suspend fun setAutoDownloadWifiOnly(enabled: Boolean) {
+        context.cadenceDataStore.edit { prefs ->
+            prefs[Keys.AUTO_DOWNLOAD_WIFI_ONLY] = enabled
+        }
+    }
+
+    suspend fun setAutoDeletePlayedDownloads(enabled: Boolean) {
+        context.cadenceDataStore.edit { prefs ->
+            prefs[Keys.AUTO_DELETE_PLAYED_DOWNLOADS] = enabled
+        }
+    }
+
+    suspend fun setAutoDeletePlayedHours(hours: Int) {
+        context.cadenceDataStore.edit { prefs ->
+            prefs[Keys.AUTO_DELETE_PLAYED_HOURS] = hours.coerceIn(1, 720)
         }
     }
 }

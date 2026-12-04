@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -22,18 +23,16 @@ import androidx.compose.material3.ContainedLoadingIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LargeTopAppBar
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.cadence.podcast.data.local.EpisodeEntity
@@ -61,13 +60,14 @@ fun HomeScreen(
     onGoToLibrary: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
     val pullState = rememberPullToRefreshState()
 
     Scaffold(
-        modifier = modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
+        modifier = modifier,
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
         topBar = {
-            LargeTopAppBar(
+            TopAppBar(
+                windowInsets = WindowInsets(0, 0, 0, 0),
                 title = {
                     Column {
                         Text("Up Next")
@@ -87,8 +87,7 @@ fun HomeScreen(
                             contentDescription = "Refresh podcasts"
                         )
                     }
-                },
-                scrollBehavior = scrollBehavior
+                }
             )
         }
     ) { innerPadding ->
@@ -108,10 +107,32 @@ fun HomeScreen(
                 .padding(innerPadding)
         ) {
             Column(modifier = Modifier.fillMaxSize()) {
+                val unplayedEpisodes = episodes.filter { !it.episode.isPlayed }
+                if (unplayedEpisodes.isNotEmpty()) {
+                    val totalRemainingMs = unplayedEpisodes.sumOf { item ->
+                        val isCurrent = playbackState.currentEpisode?.episode?.guid == item.episode.guid
+                        val dur = if (isCurrent && playbackState.durationMs > 0L) playbackState.durationMs else item.episode.durationMs
+                        val pos = if (isCurrent) playbackState.positionMs else item.episode.positionMs
+                        (dur - pos).coerceAtLeast(0L)
+                    }
+                    val countLabel = if (unplayedEpisodes.size == 1) "1 episode" else "${unplayedEpisodes.size} episodes"
+                    val summaryText = if (totalRemainingMs > 0L) {
+                        "$countLabel • ${FormatUtils.formatTotalDuration(totalRemainingMs)}"
+                    } else {
+                        countLabel
+                    }
+                    Text(
+                        text = summaryText,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 4.dp)
+                    )
+                }
+
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                        .padding(horizontal = 16.dp, vertical = 6.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     EpisodeFilter.entries.forEach { filter ->
@@ -190,10 +211,13 @@ fun HomeScreen(
                             items = episodes,
                             key = { it.episode.guid }
                         ) { item ->
+                            val isCurrent = playbackState.currentEpisode?.episode?.guid == item.episode.guid
                             EpisodeCard(
                                 item = item,
-                                isCurrentEpisode = playbackState.currentEpisode?.episode?.guid == item.episode.guid,
+                                isCurrentEpisode = isCurrent,
                                 isPlaying = playbackState.isPlaying,
+                                currentPositionMs = if (isCurrent) playbackState.positionMs else item.episode.positionMs,
+                                currentDurationMs = if (isCurrent) playbackState.durationMs else item.episode.durationMs,
                                 onPlayClick = { onPlayEpisode(item) },
                                 onDownloadClick = { onDownloadEpisode(item.episode) },
                                 onCancelDownloadClick = { onCancelDownload(item.episode.guid) },

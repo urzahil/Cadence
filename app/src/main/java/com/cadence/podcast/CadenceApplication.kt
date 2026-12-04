@@ -29,6 +29,7 @@ class AppContainer(application: Application) {
         episodeDao = database.episodeDao()
     )
     val repository: PodcastRepository = PodcastRepository(
+        context = application,
         database = database,
         okHttpClient = okHttpClient,
         rssFeedParser = rssFeedParser,

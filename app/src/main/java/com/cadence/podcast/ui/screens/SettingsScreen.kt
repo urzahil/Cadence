@@ -4,35 +4,43 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.BatterySaver
 import androidx.compose.material.icons.rounded.CloudDone
 import androidx.compose.material.icons.rounded.CloudSync
 import androidx.compose.material.icons.rounded.DeleteSweep
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.FileDownload
 import androidx.compose.material.icons.rounded.FileUpload
 import androidx.compose.material.icons.rounded.LinkOff
+import androidx.compose.material.icons.rounded.PlayCircleOutline
+import androidx.compose.material.icons.rounded.Remove
 import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilledTonalIconButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.LargeTopAppBar
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -41,19 +49,27 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.cadence.podcast.data.preferences.GPodderConfig
+import com.cadence.podcast.data.preferences.PlaybackPreferences
 import com.cadence.podcast.ui.util.FormatUtils
 
 @Composable
 fun SettingsScreen(
     gPodderConfig: GPodderConfig,
+    playbackPreferences: PlaybackPreferences,
     lastFeedRefreshEpochMs: Long,
     downloadedBytes: Long,
     isRefreshing: Boolean,
     isBusy: Boolean,
+    onSetSkipBackward: (Int) -> Unit,
+    onSetSkipForward: (Int) -> Unit,
+    onSetAutoDownloadNewEpisodes: (Boolean) -> Unit,
+    onSetAutoDownloadWifiOnly: (Boolean) -> Unit,
+    onSetAutoDeletePlayedDownloads: (Boolean) -> Unit,
+    onSetAutoDeletePlayedHours: (Int) -> Unit,
     onConnectGPodder: (serverUrl: String, username: String, password: String, deviceId: String) -> Unit,
     onDisconnectGPodder: () -> Unit,
     onSyncNow: () -> Unit,
@@ -62,8 +78,6 @@ fun SettingsScreen(
     onClearAllDownloads: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
-
     var serverUrl by remember { mutableStateOf(gPodderConfig.serverUrl) }
     var username by remember { mutableStateOf(gPodderConfig.username) }
     var password by remember { mutableStateOf(gPodderConfig.password) }
@@ -82,11 +96,12 @@ fun SettingsScreen(
     }
 
     Scaffold(
-        modifier = modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
+        modifier = modifier,
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
         topBar = {
-            LargeTopAppBar(
-                title = { Text("Sync & Storage") },
-                scrollBehavior = scrollBehavior
+            TopAppBar(
+                windowInsets = WindowInsets(0, 0, 0, 0),
+                title = { Text("Settings") }
             )
         }
     ) { innerPadding ->
@@ -99,6 +114,208 @@ fun SettingsScreen(
                 .padding(top = 8.dp, bottom = 120.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
+            // Playback Skip Intervals Card
+            ElevatedCard(
+                shape = MaterialTheme.shapes.extraLarge,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(20.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.PlayCircleOutline,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                        Column {
+                            Text(
+                                text = "Playback",
+                                style = MaterialTheme.typography.titleLarge
+                            )
+                            Text(
+                                text = "Configure skip backward and forward intervals",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+
+                    SkipIntervalRow(
+                        label = "Skip backward",
+                        seconds = playbackPreferences.skipBackwardSec,
+                        onDecrement = { onSetSkipBackward((playbackPreferences.skipBackwardSec - 5).coerceAtLeast(5)) },
+                        onIncrement = { onSetSkipBackward((playbackPreferences.skipBackwardSec + 5).coerceAtMost(120)) }
+                    )
+
+                    SkipIntervalRow(
+                        label = "Skip forward",
+                        seconds = playbackPreferences.skipForwardSec,
+                        onDecrement = { onSetSkipForward((playbackPreferences.skipForwardSec - 5).coerceAtLeast(5)) },
+                        onIncrement = { onSetSkipForward((playbackPreferences.skipForwardSec + 5).coerceAtMost(120)) }
+                    )
+                }
+            }
+
+            // Auto-download & Auto-delete Card
+            ElevatedCard(
+                shape = MaterialTheme.shapes.extraLarge,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(20.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Download,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                        Column {
+                            Text(
+                                text = "Auto-download",
+                                style = MaterialTheme.typography.titleLarge
+                            )
+                            Text(
+                                text = "Manage automatic episode downloads and cleanup",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                            Text(
+                                text = "Download new episodes",
+                                style = MaterialTheme.typography.titleMedium
+                            )
+                            Text(
+                                text = "Automatically download newly published episodes on refresh",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = playbackPreferences.autoDownloadNewEpisodes,
+                            onCheckedChange = onSetAutoDownloadNewEpisodes
+                        )
+                    }
+
+                    if (playbackPreferences.autoDownloadNewEpisodes) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                                Text(
+                                    text = "Wi-Fi only",
+                                    style = MaterialTheme.typography.titleSmall
+                                )
+                                Text(
+                                    text = "Only auto-download when connected to Wi-Fi",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Switch(
+                                checked = playbackPreferences.autoDownloadWifiOnly,
+                                onCheckedChange = onSetAutoDownloadWifiOnly
+                            )
+                        }
+                    }
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                            Text(
+                                text = "Auto-delete played episodes",
+                                style = MaterialTheme.typography.titleMedium
+                            )
+                            Text(
+                                text = "Remove downloaded files after they have been played",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = playbackPreferences.autoDeletePlayedDownloads,
+                            onCheckedChange = onSetAutoDeletePlayedDownloads
+                        )
+                    }
+
+                    if (playbackPreferences.autoDeletePlayedDownloads) {
+                        val hourSteps = listOf(1, 2, 6, 12, 24, 48, 72, 168)
+                        val currentHours = playbackPreferences.autoDeletePlayedHours
+                        val prevHours = hourSteps.lastOrNull { it < currentHours } ?: hourSteps.first()
+                        val nextHours = hourSteps.firstOrNull { it > currentHours } ?: hourSteps.last()
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = "Delete if older than",
+                                style = MaterialTheme.typography.titleMedium
+                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                FilledTonalIconButton(
+                                    onClick = { onSetAutoDeletePlayedHours(prevHours) },
+                                    enabled = currentHours > hourSteps.first(),
+                                    modifier = Modifier.size(36.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Remove,
+                                        contentDescription = "Decrease hours",
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                                Text(
+                                    text = "${currentHours}h",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    textAlign = TextAlign.Center,
+                                    modifier = Modifier.width(52.dp)
+                                )
+                                FilledTonalIconButton(
+                                    onClick = { onSetAutoDeletePlayedHours(nextHours) },
+                                    enabled = currentHours < hourSteps.last(),
+                                    modifier = Modifier.size(36.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Add,
+                                        contentDescription = "Increase hours",
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             // Custom gPodder v2 Sync Card
             ElevatedCard(
                 shape = MaterialTheme.shapes.extraLarge,
@@ -335,6 +552,58 @@ fun SettingsScreen(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SkipIntervalRow(
+    label: String,
+    seconds: Int,
+    onDecrement: () -> Unit,
+    onIncrement: () -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.titleMedium
+        )
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            FilledTonalIconButton(
+                onClick = onDecrement,
+                enabled = seconds > 5,
+                modifier = Modifier.size(36.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Remove,
+                    contentDescription = "Decrease $label",
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+            Text(
+                text = "${seconds}s",
+                style = MaterialTheme.typography.titleMedium,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.width(44.dp)
+            )
+            FilledTonalIconButton(
+                onClick = onIncrement,
+                enabled = seconds < 120,
+                modifier = Modifier.size(36.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Add,
+                    contentDescription = "Increase $label",
+                    modifier = Modifier.size(18.dp)
+                )
             }
         }
     }

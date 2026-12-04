@@ -19,6 +19,19 @@ object FormatUtils {
         }
     }
 
+    fun formatTotalDuration(ms: Long): String {
+        if (ms <= 0L) return "0m"
+        val totalMinutes = TimeUnit.MILLISECONDS.toMinutes(ms)
+        val hours = totalMinutes / 60
+        val minutes = totalMinutes % 60
+        return when {
+            hours > 0 && minutes > 0 -> "${hours}h ${minutes}m"
+            hours > 0 -> "${hours}h"
+            totalMinutes > 0 -> "${totalMinutes}m"
+            else -> "< 1m"
+        }
+    }
+
     fun formatDateShort(epochMs: Long): String {
         if (epochMs <= 0L) return ""
         val now = System.currentTimeMillis()
