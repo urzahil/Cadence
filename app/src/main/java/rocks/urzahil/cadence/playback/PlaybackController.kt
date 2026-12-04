@@ -94,6 +94,16 @@ class PlaybackController(
         }
     }
 
+    /**
+     * The service can be destroyed while the app keeps running (e.g. the system reclaims it while
+     * paused). The controller is then dead, so drop it: the next command connects again.
+     */
+    private val controllerListener = object : MediaController.Listener {
+        override fun onDisconnected(controller: MediaController) {
+            onControllerDisconnected(controller)
+        }
+    }
+
     init {
         observeCurrentEpisode()
         scope.launch {
@@ -126,7 +136,10 @@ class PlaybackController(
         controllerDeferred?.let { existing -> if (!existing.isCancelled) return existing }
         val deferred = scope.async {
             val sessionToken = SessionToken(context, ComponentName(context, PlaybackService::class.java))
-            val controller = MediaController.Builder(context, sessionToken).buildAsync().await()
+            val controller = MediaController.Builder(context, sessionToken)
+                .setListener(controllerListener)
+                .buildAsync()
+                .await()
             mediaController = controller
             controller.addListener(playerListener)
             syncFromController(controller)
@@ -200,7 +213,12 @@ class PlaybackController(
     }
 
     fun togglePlayPause() {
-        val controller = mediaController ?: return
+        val controller = mediaController
+        if (controller == null) {
+            // Disconnected: reconnect and resume the episode from its saved position.
+            _state.value.currentEpisode?.let(::playEpisode)
+            return
+        }
         if (controller.isPlaying) controller.pause() else controller.play()
     }
 
@@ -242,6 +260,19 @@ class PlaybackController(
         mediaController?.setPlaybackSpeed(clamped)
         _state.update { it.copy(playbackSpeed = clamped) }
         scope.launch { repository.syncPreferences.setPlaybackSpeed(clamped) }
+    }
+
+    private fun onControllerDisconnected(controller: MediaController) {
+        if (mediaController !== controller) return
+        controller.removeListener(playerListener)
+        stopPositionTicker()
+        mediaController = null
+        controllerDeferred = null
+        // The dead controller can't be queried any more, so save the last known position.
+        persistCurrent(queueGPodderAction = true)
+        // Keep the episode on screen so play can resume it after reconnecting.
+        _state.update { it.copy(isPlaying = false, isBuffering = false) }
+        controller.release()
     }
 
     private suspend fun syncFromController(controller: MediaController) {

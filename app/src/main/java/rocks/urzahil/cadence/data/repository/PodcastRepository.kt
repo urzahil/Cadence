@@ -27,7 +27,9 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
@@ -59,6 +61,7 @@ class PodcastRepository(
     private val podcastDao = database.podcastDao()
     private val episodeDao = database.episodeDao()
     private val pendingActionDao = database.pendingActionDao()
+    private val refreshMutex = Mutex()
 
     fun observeSubscribedPodcasts(): Flow<List<PodcastEntity>> = podcastDao.observeSubscribedPodcasts()
     fun observePodcast(feedUrl: String): Flow<PodcastEntity?> = podcastDao.observePodcast(feedUrl)
@@ -272,18 +275,28 @@ class PodcastRepository(
     /**
      * Runs ONLY on app startup or manual user pull-to-refresh / Sync Now.
      * Never scheduled as a background OS job.
+     *
+     * Serialised by [refreshMutex]: a second call waits for the first to finish instead of
+     * racing it over the pending gPodder queues and sync cursors.
      */
     suspend fun refreshAll(): RefreshSummary = withContext(ioDispatcher) {
-        var gPodderSynced = false
-        var gPodderError: String? = null
+        refreshMutex.withLock { refreshAllLocked() }
+    }
 
+    private suspend fun refreshAllLocked(): RefreshSummary {
+        val gPodderErrors = mutableListOf<String>()
         val config = syncPreferences.getGPodderConfig()
-        if (config.isConfigured) {
-            runCatchingCancellable { syncWithGPodder(config) }
-                .onSuccess { gPodderSynced = true }
-                .onFailure { err -> gPodderError = describeGPodderError(err) }
+
+        // 1. Subscriptions first, so remote additions, removals and URL rewrites decide what gets refreshed.
+        val subscriptionSync = if (config.isConfigured) {
+            runCatchingCancellable { syncSubscriptions(config) }
+                .onFailure { err -> gPodderErrors += describeGPodderError(err) }
+                .getOrNull()
+        } else {
+            null
         }
 
+        // 2. Refresh every subscribed feed.
         val subscribed = podcastDao.getSubscribedPodcasts()
         val playbackPrefs = syncPreferences.getPlaybackPreferences()
         val autoDownloadNew = playbackPrefs.autoDownloadNewEpisodes &&
@@ -308,15 +321,37 @@ class PodcastRepository(
                 }
             }
         }
+        val failedFeeds = subscribed.zip(results)
+            .filter { (_, result) -> result.isFailure }
+            .mapTo(HashSet()) { (podcast, _) -> podcast.feedUrl }
+
+        // 3. Episode actions after the refresh, so an action for an episode published since the
+        //    last refresh finds that episode instead of being skipped.
+        var gPodderSynced = false
+        if (subscriptionSync != null) {
+            runCatchingCancellable {
+                syncEpisodeActions(config, unavailableFeeds = failedFeeds + subscriptionSync.failedFeeds)
+            }.onSuccess { episodeCursor ->
+                syncPreferences.updateSyncTimestamps(
+                    subscriptionSyncSec = subscriptionSync.cursor,
+                    episodeSyncSec = episodeCursor
+                )
+                gPodderSynced = true
+                if (subscriptionSync.failedFeeds.isNotEmpty()) {
+                    gPodderErrors += "${subscriptionSync.failedFeeds.size} gPodder subscription change(s) " +
+                        "couldn't be applied; retrying on next sync"
+                }
+            }.onFailure { err -> gPodderErrors += describeGPodderError(err) }
+        }
 
         syncPreferences.updateLastFeedRefresh(System.currentTimeMillis())
         cleanupOldPlayedDownloads()
 
-        RefreshSummary(
+        return RefreshSummary(
             feedsRefreshed = results.count { it.isSuccess },
             feedErrors = results.count { it.isFailure },
             gPodderSynced = gPodderSynced,
-            gPodderError = gPodderError
+            gPodderError = gPodderErrors.takeIf { it.isNotEmpty() }?.joinToString(" • ")
         )
     }
 
@@ -334,25 +369,35 @@ class PodcastRepository(
             }
     }
 
-    private suspend fun syncWithGPodder(config: GPodderConfig) {
+    /**
+     * @property cursor the subscription cursor to store once the whole sync succeeds. It stays at
+     *   the previous value when a remote change couldn't be applied, so the next sync fetches it again.
+     * @property failedFeeds feeds whose remote change couldn't be applied locally.
+     */
+    private data class SubscriptionSyncResult(val cursor: Long, val failedFeeds: Set<String>)
+
+    private suspend fun syncSubscriptions(config: GPodderConfig): SubscriptionSyncResult {
         gPodderClient.login(config)
 
-        // 1. Pull remote subscription changes. A local change still waiting to be uploaded
-        //    wins over the remote one for the same feed.
+        // Pull remote subscription changes. A local change still waiting to be uploaded
+        // wins over the remote one for the same feed.
         val subDelta = gPodderClient.getSubscriptionChanges(config, config.lastSubscriptionSyncSec)
         val pendingByFeed = pendingActionDao.getSubscriptionChanges().associateBy { it.feedUrl }
         val localSubscribed = podcastDao.getSubscribedPodcasts().map { it.feedUrl }.toSet()
 
-        subDelta.add
-            .filter { it !in localSubscribed && pendingByFeed[it]?.isAdd != false }
-            .mapConcurrently(FEED_FETCH_CONCURRENCY) { url ->
-                runCatchingCancellable { subscribeToFeed(url, queueGPodderChange = false) }
-            }
-        subDelta.remove
-            .filter { it in localSubscribed && pendingByFeed[it]?.isAdd != true }
-            .forEach { url -> runCatchingCancellable { unsubscribeFromFeed(url, queueGPodderChange = false) } }
+        val remoteAdds = subDelta.add.filter { it !in localSubscribed && pendingByFeed[it]?.isAdd != false }
+        val addResults = remoteAdds.mapConcurrently(FEED_FETCH_CONCURRENCY) { url ->
+            runCatchingCancellable { subscribeToFeed(url, queueGPodderChange = false) }
+        }
+        val remoteRemoves = subDelta.remove.filter { it in localSubscribed && pendingByFeed[it]?.isAdd != true }
+        val removeResults = remoteRemoves.map { url ->
+            runCatchingCancellable { unsubscribeFromFeed(url, queueGPodderChange = false) }
+        }
+        val failedFeeds = (remoteAdds.zip(addResults) + remoteRemoves.zip(removeResults))
+            .filter { (_, result) -> result.isFailure }
+            .mapTo(LinkedHashSet()) { (url, _) -> url }
 
-        // 2. Push pending local subscription changes (or the whole local library on first sync).
+        // Push pending local subscription changes (or the whole local library on first sync).
         val pendingSubChanges = pendingActionDao.getSubscriptionChanges()
         val toAdd = linkedSetOf<String>()
         val toRemove = linkedSetOf<String>()
@@ -374,8 +419,22 @@ class PodcastRepository(
             pendingActionDao.deleteSubscriptionChangesUpTo(it)
         }
 
-        // 3. Pull remote episode actions: newest per episode, skipped when a newer local
-        //    action is still pending (it will be pushed in step 4).
+        // Re-fetching from the old cursor is safe: changes that were applied, and our own
+        // uploads, are filtered out above because they already match the local library.
+        val cursor = if (failedFeeds.isEmpty()) latestSubTimestamp else config.lastSubscriptionSyncSec
+        return SubscriptionSyncResult(cursor, failedFeeds)
+    }
+
+    /**
+     * Pulls and pushes episode actions and returns the episode cursor to store.
+     *
+     * An action for an episode that isn't in the database is skipped. If its podcast is in
+     * [unavailableFeeds] (its refresh or remote subscription failed this time), the episode may
+     * simply be missing for now, so the cursor isn't advanced and the action is fetched again.
+     */
+    private suspend fun syncEpisodeActions(config: GPodderConfig, unavailableFeeds: Set<String>): Long {
+        // Pull remote episode actions: newest per episode, skipped when a newer local
+        // action is still pending (it will be pushed below).
         val epResp = gPodderClient.getEpisodeActions(config, config.lastEpisodeSyncSec)
         val pendingByEpisode = pendingActionDao.getAllActions().associateBy { it.episodeAudioUrl }
         val latestRemote = epResp.actions
@@ -383,8 +442,13 @@ class PodcastRepository(
             .groupBy { it.episode }
             .mapValues { (_, actions) -> actions.maxBy { GPodderTime.parse(it.timestamp) ?: Instant.EPOCH } }
 
+        var holdCursor = false
         for ((audioUrl, action) in latestRemote) {
-            val localEp = episodeDao.getEpisodeByAudioUrl(audioUrl) ?: continue
+            val localEp = episodeDao.getEpisodeByAudioUrl(audioUrl)
+            if (localEp == null) {
+                if (action.podcast in unavailableFeeds) holdCursor = true
+                continue
+            }
             val remoteTime = GPodderTime.parse(action.timestamp) ?: Instant.EPOCH
             val pending = pendingByEpisode[audioUrl]
             if (pending != null) {
@@ -409,7 +473,7 @@ class PodcastRepository(
             }
         }
 
-        // 4. Push pending local episode actions.
+        // Push pending local episode actions.
         var latestEpTimestamp = epResp.timestamp
         val pendingActions = pendingActionDao.getAllActions()
         if (pendingActions.isNotEmpty()) {
@@ -431,10 +495,7 @@ class PodcastRepository(
             pendingActionDao.deleteActionsUpTo(pendingActions.maxOf { it.id })
         }
 
-        syncPreferences.updateSyncTimestamps(
-            subscriptionSyncSec = latestSubTimestamp,
-            episodeSyncSec = latestEpTimestamp
-        )
+        return if (holdCursor) config.lastEpisodeSyncSec else latestEpTimestamp
     }
 
     /** Applies a server-side URL rewrite (`update_urls`) to the local library. */
