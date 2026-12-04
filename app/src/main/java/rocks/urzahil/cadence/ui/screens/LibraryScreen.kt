@@ -182,7 +182,7 @@ fun LibraryScreen(
                         bottom = if (inSelectionMode) 96.dp else 88.dp // clears the selection bar or FAB
                     ),
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
                     modifier = Modifier.fillMaxSize()
                 ) {
                     items(podcasts, key = { it.feedUrl }) { podcast ->

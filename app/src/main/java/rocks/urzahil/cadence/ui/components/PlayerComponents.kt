@@ -286,7 +286,7 @@ fun EpisodeCard(
                 onLongClick = onLongClick
             )
     ) {
-        Column(modifier = Modifier.padding(16.dp)) {
+        Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(12.dp)
@@ -389,14 +389,14 @@ fun EpisodeCard(
                 PlaybackPosition(episode.positionMs, episode.durationMs)
             }
             if (position.positionMs > 0 && position.durationMs > 0 && !episode.isPlayed) {
-                Spacer(Modifier.height(10.dp))
+                Spacer(Modifier.height(6.dp))
                 EpisodeProgress(
                     position = position,
                     animate = isCurrentEpisode && isPlaying
                 )
             }
 
-            Spacer(Modifier.height(10.dp))
+            Spacer(Modifier.height(6.dp))
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,

@@ -125,7 +125,7 @@ fun PodcastDetailScreen(
                     // Leave room for the floating selection bar only while it is shown.
                     bottom = if (inSelectionMode) 96.dp else 16.dp
                 ),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier.fillMaxSize()
             ) {
                 if (podcast != null) {
