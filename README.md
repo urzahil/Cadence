@@ -5,11 +5,11 @@ A clean, Material 3 Expressive Android podcast player built with Kotlin, Jetpack
 ## Features
 
 - **Material 3 Expressive UI**: Uses `MaterialExpressiveTheme` with `MotionScheme.expressive()`, dynamic color (Android 12+), warm terracotta expressive fallback palette, `LinearWavyProgressIndicator`, `ContainedLoadingIndicator`, and spring-morphing play/pause controls.
-- **Stream & Offline Downloads**: Stream episodes directly or download locally to app storage for offline playback, with live download progress, cancellation, and storage management.
+- **Stream & Offline Downloads**: Stream episodes directly or download locally to app storage for offline playback.
 - **Up Next**: Unplayed episodes of your shows, oldest first. Back-catalogue episodes published more than 30 days before you subscribed stay on the show page unless you start or download them.
 - **Background Audio Playback**: Powered by AndroidX Media3 (`ExoPlayer` + `MediaSessionService`) so playback continues with the screen off or app minimized, complete with lock-screen & notification controls and automatic pause on headphone disconnect.
-- **Custom gPodder v2 Sync**: Connect to `gpodder.net` or any self-hosted gPodder API v2 server with custom URL and authentication (HTTP Basic + session cookies). Syncs both subscriptions and episode playback progress; the password is encrypted with an Android Keystore key.
-- **RSS, Atom & OPML**: Subscribe directly via RSS or Atom feed URL or import/export OPML subscription files (no built-in search).
+- **Custom gPodder v2 Sync**: Connect to `gpodder.net` or any self-hosted gPodder API v2 server with custom URL and authentication (HTTP Basic + session cookies). Syncs both subscriptions and episode playback progress.
+- **RSS, Atom & OPML**: Subscribe directly via RSS or Atom feed URL or import/export OPML subscription files.
 - **Zero Background Jobs**: No `WorkManager`, alarms, or background polling. Feeds and gPodder sync run strictly on app startup and when you pull down to refresh or tap Sync Now.
 
 ## License
