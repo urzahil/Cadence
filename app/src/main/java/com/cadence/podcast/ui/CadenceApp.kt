@@ -192,9 +192,6 @@ fun CadenceApp(viewModel: MainViewModel) {
                     isBusy = isBusy,
                     onRefresh = { viewModel.refreshAll(isStartup = false) },
                     onSubscribeFeed = viewModel::subscribeToFeed,
-                    onImportOpmlClick = {
-                        importOpmlLauncher.launch(arrayOf("text/xml", "application/xml", "text/x-opml", "*/*"))
-                    },
                     onOpenPodcast = { feedUrl ->
                         navController.navigate("podcast/${Uri.encode(feedUrl)}")
                     }
