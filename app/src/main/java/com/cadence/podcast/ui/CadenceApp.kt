@@ -65,7 +65,7 @@ private enum class TopDestination(
     val icon: ImageVector
 ) {
     HOME("home", "Up Next", Icons.Rounded.Headphones),
-    LIBRARY("library", "Shows", Icons.Rounded.Podcasts),
+    LIBRARY("library", "Podcasts", Icons.Rounded.Podcasts),
     SETTINGS("settings", "Settings", Icons.Rounded.Settings)
 }
 

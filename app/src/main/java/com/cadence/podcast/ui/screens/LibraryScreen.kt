@@ -70,7 +70,7 @@ fun LibraryScreen(
                 windowInsets = WindowInsets(0, 0, 0, 0),
                 title = {
                     Text(
-                        text = "Shows",
+                        text = "Podcasts",
                         color = MaterialTheme.colorScheme.primary
                     )
                 }
