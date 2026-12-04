@@ -9,3 +9,8 @@
 .externalNativeBuild
 .cxx
 local.properties
+.kotlin
+*.jks
+*.p12
+*.keystore
+/dist
