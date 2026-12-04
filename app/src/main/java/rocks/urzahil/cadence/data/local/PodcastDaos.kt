@@ -77,6 +77,10 @@ interface EpisodeDao {
     @Query("SELECT * FROM episodes WHERE guid = :guid LIMIT 1")
     suspend fun getEpisode(guid: String): EpisodeEntity?
 
+    /** Keep [guids] under SQLite's bound-variable limit; callers chunk large lists. */
+    @Query("SELECT * FROM episodes WHERE guid IN (:guids)")
+    suspend fun getEpisodes(guids: List<String>): List<EpisodeEntity>
+
     @Transaction
     @Query("SELECT * FROM episodes WHERE guid = :guid LIMIT 1")
     suspend fun getEpisodeWithPodcast(guid: String): EpisodeWithPodcast?
@@ -146,6 +150,22 @@ interface EpisodeDao {
         playedAtEpochMs: Long = System.currentTimeMillis()
     )
 
+    /** Bulk form of [setPlayed]: one statement for many episodes. Callers chunk large lists. */
+    @Query(
+        """
+        UPDATE episodes
+        SET isPlayed = :isPlayed,
+            positionMs = CASE WHEN :isPlayed = 1 THEN durationMs ELSE 0 END,
+            playedAtEpochMs = CASE WHEN :isPlayed = 1 THEN :playedAtEpochMs ELSE 0 END
+        WHERE guid IN (:guids)
+        """
+    )
+    suspend fun setPlayedForEpisodes(
+        guids: List<String>,
+        isPlayed: Boolean,
+        playedAtEpochMs: Long = System.currentTimeMillis()
+    )
+
     @Query("UPDATE episodes SET downloadState = :state, downloadProgress = :progress, localFilePath = :localFilePath, fileSizeBytes = :fileSizeBytes WHERE guid = :guid")
     suspend fun updateDownloadState(
         guid: String,
@@ -170,6 +190,9 @@ interface EpisodeDao {
     @Query("SELECT * FROM episodes WHERE podcastFeedUrl = :feedUrl AND isPlayed = 0")
     suspend fun getUnplayedEpisodes(feedUrl: String): List<EpisodeEntity>
 
+    @Query("SELECT * FROM episodes WHERE podcastFeedUrl IN (:feedUrls) AND isPlayed = 0")
+    suspend fun getUnplayedEpisodesForFeeds(feedUrls: List<String>): List<EpisodeEntity>
+
     /** Moves episodes to a renamed feed URL, rewriting their feed-scoped keys too. */
     @Query(
         """
@@ -191,14 +214,32 @@ interface PendingActionDao {
     @Insert
     suspend fun insertAction(action: PendingGPodderActionEntity)
 
+    @Insert
+    suspend fun insertActions(actions: List<PendingGPodderActionEntity>)
+
     @Query("DELETE FROM pending_gpodder_actions WHERE episodeAudioUrl = :episodeAudioUrl")
     suspend fun deleteActionsForEpisode(episodeAudioUrl: String)
+
+    @Query("DELETE FROM pending_gpodder_actions WHERE episodeAudioUrl IN (:episodeAudioUrls)")
+    suspend fun deleteActionsForEpisodes(episodeAudioUrls: List<String>)
 
     /** Keeps only the latest pending action per episode so the table stays bounded. */
     @Transaction
     suspend fun replaceActionForEpisode(action: PendingGPodderActionEntity) {
         deleteActionsForEpisode(action.episodeAudioUrl)
         insertAction(action)
+    }
+
+    /**
+     * Bulk form of [replaceActionForEpisode]. When several actions share an episode, the
+     * last one wins. Callers chunk large lists.
+     */
+    @Transaction
+    suspend fun replaceActionsForEpisodes(actions: List<PendingGPodderActionEntity>) {
+        val latest = actions.associateBy { it.episodeAudioUrl }.values.toList()
+        if (latest.isEmpty()) return
+        deleteActionsForEpisodes(latest.map { it.episodeAudioUrl })
+        insertActions(latest)
     }
 
     @Query("SELECT * FROM pending_gpodder_actions ORDER BY id ASC")
