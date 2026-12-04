@@ -330,6 +330,61 @@ class PodcastRepositoryTest {
         assertEquals(103L, config.lastEpisodeSyncSec)
     }
 
+    // Regression: when the rewrite target was already in the library, the old feed was only
+    // unsubscribed, leaving its progress and downloads stranded on a hidden show.
+    @Test
+    fun urlRewriteOntoAnExistingFeedMergesEpisodesProgressAndDownloads() = runBlocking {
+        val oldFeedUrl = url("/feed.xml")
+        val newFeedUrl = url("/feed-clean.xml")
+        val oldOnly = TestFeeds.Item(guid = "ep-3", title = "Three", audioPath = "/three.mp3")
+        serveFeed("/feed.xml", "Show", twoEpisodes + oldOnly)
+        serveFeed("/feed-clean.xml", "Show", twoEpisodes)
+        repository.subscribeToFeed(oldFeedUrl)
+        repository.subscribeToFeed(newFeedUrl)
+
+        val dao = database.episodeDao()
+        repository.recordPlaybackProgress(episodeKey(oldFeedUrl, "ep-1"), 300_000, 3_600_000, 0, queueGPodderAction = false)
+        repository.setEpisodePlayed(episodeKey(oldFeedUrl, "ep-2"), isPlayed = true)
+        val oldEp1File = tmp.newFile("old-one.mp3").apply { writeBytes(ByteArray(10)) }
+        val oldEp2File = tmp.newFile("old-two.mp3").apply { writeBytes(ByteArray(10)) }
+        val newEp2File = tmp.newFile("new-two.mp3").apply { writeBytes(ByteArray(20)) }
+        dao.updateDownloadState(episodeKey(oldFeedUrl, "ep-1"), DownloadState.DOWNLOADED, 1f, oldEp1File.absolutePath, 10)
+        dao.updateDownloadState(episodeKey(oldFeedUrl, "ep-2"), DownloadState.DOWNLOADED, 1f, oldEp2File.absolutePath, 10)
+        dao.updateDownloadState(episodeKey(newFeedUrl, "ep-2"), DownloadState.DOWNLOADED, 1f, newEp2File.absolutePath, 20)
+
+        prefs.saveGPodderCredentials(url("/"), "user", "secret", "phone-1")
+        routes["POST /api/2/auth/user/login.json"] = { MockResponse() }
+        routes["GET /api/2/subscriptions/user/phone-1.json"] = { json("""{"add": [], "remove": [], "timestamp": 100}""") }
+        routes["POST /api/2/subscriptions/user/phone-1.json"] = {
+            json("""{"timestamp": 101, "update_urls": [["$oldFeedUrl", "$newFeedUrl"]]}""")
+        }
+        routes["GET /api/2/episodes/user.json"] = { json("""{"timestamp": 200, "actions": []}""") }
+
+        val summary = repository.refreshAll()
+
+        assertNull(summary.gPodderError)
+        assertNull(database.podcastDao().getPodcast(oldFeedUrl))
+        assertTrue(dao.getEpisodesForFeed(oldFeedUrl).isEmpty())
+        assertEquals(
+            setOf("ep-1", "ep-2", "ep-3").map { episodeKey(newFeedUrl, it) }.toSet(),
+            dao.getEpisodesForFeed(newFeedUrl).map { it.guid }.toSet()
+        )
+
+        // Progress and the only download move to the matching episode.
+        val ep1 = dao.getEpisode(episodeKey(newFeedUrl, "ep-1"))!!
+        assertEquals(300_000L, ep1.positionMs)
+        assertEquals(DownloadState.DOWNLOADED, ep1.downloadState)
+        assertEquals(oldEp1File.absolutePath, ep1.localFilePath)
+        assertTrue(oldEp1File.exists())
+
+        // Played state merges; the new feed's own download wins and the duplicate is deleted.
+        val ep2 = dao.getEpisode(episodeKey(newFeedUrl, "ep-2"))!!
+        assertTrue(ep2.isPlayed)
+        assertEquals(newEp2File.absolutePath, ep2.localFilePath)
+        assertTrue(newEp2File.exists())
+        assertFalse(oldEp2File.exists())
+    }
+
     @Test
     fun gPodderAuthFailureIsReportedWithoutBreakingFeedRefresh() = runBlocking {
         serveFeed("/feed.xml", "Show", twoEpisodes)

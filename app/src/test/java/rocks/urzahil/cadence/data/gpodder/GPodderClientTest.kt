@@ -75,6 +75,20 @@ class GPodderClientTest {
     }
 
     @Test
+    fun redirectBetweenHttpAndHttpsIsNotFollowed() = runBlocking {
+        val httpsTarget = "https://${server.hostName}:${server.port}/gpodder/api/2/auth/jane/login.json"
+        server.enqueue(MockResponse().setResponseCode(301).setHeader("Location", httpsTarget))
+        try {
+            client.login(config())
+            fail("expected GPodderException")
+        } catch (e: GPodderException) {
+            assertNull(e.statusCode)
+            assertTrue(e.message, e.message!!.contains("Set the server URL to https://${server.hostName}:${server.port}/gpodder "))
+        }
+        assertEquals(1, server.requestCount)
+    }
+
+    @Test
     fun parsesUpdateUrlsFromSubscriptionUpload() = runBlocking {
         server.enqueue(
             MockResponse().setBody(

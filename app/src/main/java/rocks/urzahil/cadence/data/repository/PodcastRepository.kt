@@ -11,11 +11,13 @@ import rocks.urzahil.cadence.data.gpodder.GPodderClient
 import rocks.urzahil.cadence.data.gpodder.GPodderException
 import rocks.urzahil.cadence.data.gpodder.GPodderTime
 import rocks.urzahil.cadence.data.local.CadenceDatabase
+import rocks.urzahil.cadence.data.local.DownloadState
 import rocks.urzahil.cadence.data.local.EpisodeEntity
 import rocks.urzahil.cadence.data.local.EpisodeWithPodcast
 import rocks.urzahil.cadence.data.local.PendingGPodderActionEntity
 import rocks.urzahil.cadence.data.local.PendingSubscriptionChangeEntity
 import rocks.urzahil.cadence.data.local.PodcastEntity
+import rocks.urzahil.cadence.data.local.episodeKey
 import rocks.urzahil.cadence.data.opml.OpmlManager
 import rocks.urzahil.cadence.data.preferences.GPodderConfig
 import rocks.urzahil.cadence.data.preferences.SyncPreferences
@@ -35,6 +37,7 @@ import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.ByteArrayInputStream
+import java.io.File
 import java.time.Instant
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.cancellation.CancellationException
@@ -69,6 +72,9 @@ class PodcastRepository(
     fun observeEpisodesForPodcast(feedUrl: String): Flow<List<EpisodeWithPodcast>> = episodeDao.observeEpisodesForPodcast(feedUrl)
     fun observeEpisode(guid: String): Flow<EpisodeWithPodcast?> = episodeDao.observeEpisode(guid)
     fun observeDownloadedBytes(): Flow<Long> = episodeDao.observeDownloadedBytes()
+
+    /** Episodes whose download failed for lack of storage. */
+    val downloadStorageFailures: Flow<EpisodeEntity> = downloadManager.storageFailures
 
     suspend fun getEpisodeWithPodcast(guid: String): EpisodeWithPodcast? = episodeDao.getEpisodeWithPodcast(guid)
     suspend fun getUnplayedEpisodes(feedUrl: String): List<EpisodeEntity> = episodeDao.getUnplayedEpisodes(feedUrl)
@@ -498,19 +504,84 @@ class PodcastRepository(
         return if (holdCursor) config.lastEpisodeSyncSec else latestEpTimestamp
     }
 
-    /** Applies a server-side URL rewrite (`update_urls`) to the local library. */
-    private suspend fun renameFeed(oldUrl: String, newUrl: String) = database.withTransaction {
-        val oldPodcast = podcastDao.getPodcast(oldUrl) ?: return@withTransaction
-        val existingNew = podcastDao.getPodcast(newUrl)
-        if (existingNew == null) {
-            podcastDao.upsertPodcast(oldPodcast.copy(feedUrl = newUrl))
+    /**
+     * Applies a server-side URL rewrite (`update_urls`) to the local library.
+     *
+     * When [newUrl] is already in the library, the old feed is merged into it: listening progress,
+     * played state and downloads move to the matching episode, and episodes only the old feed had
+     * are moved across. Nothing is left behind on the old, unsubscribed feed.
+     */
+    private suspend fun renameFeed(oldUrl: String, newUrl: String) {
+        if (oldUrl == newUrl || podcastDao.getPodcast(oldUrl) == null) return
+        // Cancelled outside the transaction: a running download writes to the database, and
+        // waiting for it inside the transaction would deadlock.
+        episodeDao.getEpisodesWithDownloads(oldUrl)
+            .filter { it.downloadState == DownloadState.DOWNLOADING }
+            .forEach { downloadManager.deleteDownload(it) }
+
+        val redundantFiles = database.withTransaction {
+            val oldPodcast = podcastDao.getPodcast(oldUrl) ?: return@withTransaction emptyList<String>()
+            val existingNew = podcastDao.getPodcast(newUrl)
+            val files = if (existingNew == null) {
+                podcastDao.upsertPodcast(oldPodcast.copy(feedUrl = newUrl))
+                emptyList<String>()
+            } else {
+                podcastDao.upsertPodcast(
+                    existingNew.copy(isSubscribed = existingNew.isSubscribed || oldPodcast.isSubscribed)
+                )
+                mergeEpisodesIntoFeed(oldUrl, newUrl)
+            }
+            // Episodes not merged above don't collide with the new feed's keys, so they move as-is.
             episodeDao.moveEpisodesToFeed(oldUrl, newUrl)
             podcastDao.deletePodcast(oldUrl)
-        } else {
-            podcastDao.upsertPodcast(existingNew.copy(isSubscribed = existingNew.isSubscribed || oldPodcast.isSubscribed))
-            podcastDao.markUnsubscribed(oldUrl)
+            pendingActionDao.renameFeedInActions(oldUrl, newUrl)
+            files
         }
-        pendingActionDao.renameFeedInActions(oldUrl, newUrl)
+        redundantFiles.forEach { path -> runCatching { File(path).delete() } }
+    }
+
+    /**
+     * Must be called inside a transaction. Folds each episode of [oldUrl] that also exists in
+     * [newUrl] (same RSS guid or same audio URL) into the new one and deletes the old row.
+     * Returns the paths of downloaded files that became redundant.
+     */
+    private suspend fun mergeEpisodesIntoFeed(oldUrl: String, newUrl: String): List<String> {
+        val newEpisodes = episodeDao.getEpisodesForFeed(newUrl)
+        // Latest state per merged row, in case two old episodes fold into the same new one.
+        val merged = HashMap<String, EpisodeEntity>()
+        val newByKey = newEpisodes.associateBy { it.guid }
+        val newByAudioUrl = newEpisodes.filter { it.audioUrl.isNotBlank() }.associateBy { it.audioUrl }
+        val oldKeyPrefix = "$oldUrl::"
+        val redundantFiles = mutableListOf<String>()
+
+        for (old in episodeDao.getEpisodesForFeed(oldUrl)) {
+            val movedKey = if (old.guid.startsWith(oldKeyPrefix)) {
+                episodeKey(newUrl, old.guid.removePrefix(oldKeyPrefix))
+            } else {
+                old.guid
+            }
+            val match = newByKey[movedKey] ?: newByAudioUrl[old.audioUrl] ?: continue
+            val target = merged[match.guid] ?: match
+
+            val keepOldDownload = old.downloadState == DownloadState.DOWNLOADED &&
+                target.downloadState != DownloadState.DOWNLOADED
+            if (old.downloadState == DownloadState.DOWNLOADED && !keepOldDownload) {
+                old.localFilePath?.let(redundantFiles::add)
+            }
+            val updated = target.copy(
+                positionMs = maxOf(target.positionMs, old.positionMs),
+                isPlayed = target.isPlayed || old.isPlayed,
+                playedAtEpochMs = maxOf(target.playedAtEpochMs, old.playedAtEpochMs),
+                downloadState = if (keepOldDownload) old.downloadState else target.downloadState,
+                downloadProgress = if (keepOldDownload) old.downloadProgress else target.downloadProgress,
+                localFilePath = if (keepOldDownload) old.localFilePath else target.localFilePath,
+                fileSizeBytes = if (keepOldDownload) old.fileSizeBytes else target.fileSizeBytes
+            )
+            episodeDao.updateEpisode(updated)
+            merged[updated.guid] = updated
+            episodeDao.deleteEpisode(old.guid)
+        }
+        return redundantFiles
     }
 
     private fun describeGPodderError(err: Throwable): String = when {

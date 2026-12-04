@@ -38,6 +38,10 @@ class GPodderClient(baseClient: OkHttpClient) {
     private val cookieStore = ConcurrentHashMap<String, List<Cookie>>()
 
     private val client: OkHttpClient = baseClient.newBuilder()
+        // Never follow a redirect between https and http. A downgrade would send the session
+        // cookie (and the request body) in the clear; an upgrade would drop the Authorization
+        // header and fail with a confusing 401. Either way the user should fix the server URL.
+        .followSslRedirects(false)
         .cookieJar(object : CookieJar {
             override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
                 if (cookies.isEmpty()) return
@@ -63,6 +67,7 @@ class GPodderClient(baseClient: OkHttpClient) {
             .build()
 
         client.newCall(request).execute().use { response ->
+            response.rejectSchemeChangingRedirect()
             if (!response.isSuccessful) {
                 val reason = if (response.code == 401 || response.code == 403) {
                     "Wrong username or password"
@@ -146,7 +151,30 @@ class GPodderClient(baseClient: OkHttpClient) {
     }
 
     private fun Response.requireSuccess(what: String) {
+        rejectSchemeChangingRedirect()
         if (!isSuccessful) throw GPodderException("$what (HTTP $code).", code)
+    }
+
+    /**
+     * Turns an unfollowed https <-> http redirect (see [client]) into an actionable error.
+     * No status code is set, so callers show this message rather than a generic "HTTP 301".
+     */
+    private fun Response.rejectSchemeChangingRedirect() {
+        if (!isRedirect) return
+        val target = header("Location")?.let { request.url.resolve(it) } ?: return
+        if (target.scheme == request.url.scheme) return
+        if (!target.isHttps) {
+            // Never suggest a downgrade: that is exactly what this guards against.
+            throw GPodderException(
+                "The server tried to redirect to an unencrypted http:// address. " +
+                    "Cadence won't send your gPodder session over it."
+            )
+        }
+        // Keep any base path the server lives under (everything before /api/2/).
+        val basePath = target.encodedPath.substringBefore("/api/2/", missingDelimiterValue = "/")
+        val base = target.newBuilder().encodedPath(basePath.ifEmpty { "/" }).query(null).build()
+            .toString().trimEnd('/')
+        throw GPodderException("The server moved to https. Set the server URL to $base in Settings.")
     }
 
     private fun authenticatedBuilder(url: HttpUrl, config: GPodderConfig): Request.Builder {

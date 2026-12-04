@@ -8,7 +8,11 @@ import rocks.urzahil.cadence.data.local.EpisodeEntity
 import rocks.urzahil.cadence.data.local.PodcastEntity
 import rocks.urzahil.cadence.testutil.awaitCondition
 import rocks.urzahil.cadence.testutil.inMemoryDatabase
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -48,7 +52,10 @@ class EpisodeDownloadManagerTest {
         database = inMemoryDatabase(context)
         downloadDir = tmp.newFolder("episodes")
         legacyDir = tmp.newFolder("legacy")
-        manager = EpisodeDownloadManager(downloadDir, OkHttpClient(), database.episodeDao(), listOf(legacyDir))
+        manager = EpisodeDownloadManager(
+            downloadDir, OkHttpClient(), database.episodeDao(), listOf(legacyDir),
+            availableBytes = { Long.MAX_VALUE / 2 }
+        )
         runBlocking { database.podcastDao().upsertPodcast(PodcastEntity(feedUrl = feedUrl, title = "Show")) }
     }
 
@@ -70,6 +77,47 @@ class EpisodeDownloadManagerTest {
     }
 
     private suspend fun state(guid: String) = database.episodeDao().getEpisode(guid)!!
+
+    private fun managerWithFreeSpace(reservedBytes: Long, availableBytes: (File) -> Long) =
+        EpisodeDownloadManager(
+            downloadDir, OkHttpClient(), database.episodeDao(),
+            availableBytes = availableBytes, reservedBytes = reservedBytes
+        )
+
+    @Test
+    fun downloadLargerThanFreeSpaceIsRefusedUpFront() = runBlocking {
+        val small = managerWithFreeSpace(reservedBytes = 500_000L) { 1_000_000L }
+        server.enqueue(MockResponse().setBody(Buffer().write(ByteArray(600_000))))
+        val episode = insertEpisode("big")
+        val failure = async(start = CoroutineStart.UNDISPATCHED) { small.storageFailures.first() }
+
+        small.downloadEpisode(episode)
+
+        assertEquals(episode.guid, withTimeout(10_000) { failure.await() }.guid)
+        awaitCondition { state(episode.guid).downloadState == DownloadState.FAILED }
+        awaitCondition { !small.isDownloading(episode.guid) }
+        assertTrue(downloadDir.listFiles()!!.isEmpty())
+    }
+
+    @Test
+    fun downloadOfUnknownSizeStopsWhenStorageRunsLow() = runBlocking {
+        // Free space shrinks as the partial file grows; 20 MB free with 16 MB reserved
+        // runs out at the 8 MB in-flight check.
+        val small = managerWithFreeSpace(reservedBytes = 16L * 1024 * 1024) { dir ->
+            20L * 1024 * 1024 - (dir.listFiles()?.sumOf { it.length() } ?: 0L)
+        }
+        // Chunked: no Content-Length, so only the in-flight check can catch it.
+        server.enqueue(MockResponse().setChunkedBody(Buffer().write(ByteArray(10 * 1024 * 1024)), 64 * 1024))
+        val episode = insertEpisode("unknown-size")
+        val failure = async(start = CoroutineStart.UNDISPATCHED) { small.storageFailures.first() }
+
+        small.downloadEpisode(episode)
+
+        assertEquals(episode.guid, withTimeout(20_000) { failure.await() }.guid)
+        awaitCondition { state(episode.guid).downloadState == DownloadState.FAILED }
+        awaitCondition { !small.isDownloading(episode.guid) }
+        assertTrue(downloadDir.listFiles()!!.isEmpty())
+    }
 
     @Test
     fun fileExtensionComesFromTheUrlPath() {
