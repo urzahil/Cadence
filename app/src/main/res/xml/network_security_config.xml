@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    Cleartext (http://) stays allowed app-wide, deliberately:
+    - Many podcast feeds and episode files are still served over plain HTTP, and their hosts
+      can't be listed here in advance.
+    - Self-hosted gPodder servers on a home network often have no TLS. Their host is entered by
+      the user at runtime, so it can't be listed here either.
+    Credentials are protected in code instead: server URLs default to https://, Settings warns
+    when an http:// server is entered, and GPodderClient refuses https <-> http redirects.
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>

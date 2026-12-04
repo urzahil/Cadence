@@ -5,6 +5,7 @@ import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Transaction
+import androidx.room.Update
 import androidx.room.Upsert
 import kotlinx.coroutines.flow.Flow
 
@@ -90,6 +91,15 @@ interface EpisodeDao {
 
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insertIgnore(episodes: List<EpisodeEntity>): List<Long>
+
+    @Update
+    suspend fun updateEpisode(episode: EpisodeEntity)
+
+    @Query("DELETE FROM episodes WHERE guid = :guid")
+    suspend fun deleteEpisode(guid: String)
+
+    @Query("SELECT * FROM episodes WHERE podcastFeedUrl = :feedUrl")
+    suspend fun getEpisodesForFeed(feedUrl: String): List<EpisodeEntity>
 
     @Query(
         """

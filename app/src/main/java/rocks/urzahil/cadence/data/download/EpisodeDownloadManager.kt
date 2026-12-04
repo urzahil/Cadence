@@ -11,6 +11,9 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
@@ -21,6 +24,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
@@ -36,11 +40,20 @@ class EpisodeDownloadManager(
     private val episodeDao: EpisodeDao,
     /** Directories used by older versions; still scanned so old downloads keep working and get cleaned. */
     private val legacyDirs: List<File> = emptyList(),
-    maxConcurrentDownloads: Int = 3
+    maxConcurrentDownloads: Int = 3,
+    /** Free space left on the volume holding a directory; replaceable in tests. */
+    private val availableBytes: (File) -> Long = { it.usableSpace },
+    /** Space a download must leave free, so it can't fill the device. */
+    private val reservedBytes: Long = DEFAULT_RESERVED_BYTES
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val activeDownloads = ConcurrentHashMap<String, Job>()
     private val downloadPermits = Semaphore(maxConcurrentDownloads)
+
+    private val _storageFailures = MutableSharedFlow<EpisodeEntity>(extraBufferCapacity = 16)
+
+    /** Episodes whose download failed because the device is (or would be) out of storage. */
+    val storageFailures: SharedFlow<EpisodeEntity> = _storageFailures.asSharedFlow()
 
     private fun episodesDir(): File = downloadDir.apply { mkdirs() }
 
@@ -72,7 +85,10 @@ class EpisodeDownloadManager(
                         if (!response.isSuccessful) throw IllegalStateException("Download HTTP ${response.code}")
                         val body = response.body ?: throw IllegalStateException("Empty download body")
                         val totalBytes = body.contentLength()
+                        // Known size: refuse up front rather than fill the disk and fail half-way.
+                        if (totalBytes > 0) requireFreeSpace(totalBytes)
                         var downloadedBytes = 0L
+                        var nextSpaceCheckAt = SPACE_CHECK_INTERVAL_BYTES
                         var lastReportedProgress = -1f
 
                         body.byteStream().use { input ->
@@ -84,6 +100,11 @@ class EpisodeDownloadManager(
                                     if (read == -1) break
                                     output.write(buffer, 0, read)
                                     downloadedBytes += read
+                                    // Size unknown or wrong: keep checking while writing.
+                                    if (downloadedBytes >= nextSpaceCheckAt) {
+                                        requireFreeSpace(0L)
+                                        nextSpaceCheckAt = downloadedBytes + SPACE_CHECK_INTERVAL_BYTES
+                                    }
                                     if (totalBytes > 0) {
                                         val progress = (downloadedBytes.toFloat() / totalBytes).coerceIn(0f, 1f)
                                         if (progress - lastReportedProgress >= 0.03f) {
@@ -111,8 +132,9 @@ class EpisodeDownloadManager(
             episodeDao.updateDownloadState(
                 episode.guid, DownloadState.DOWNLOADED, 1f, targetFile.absolutePath, targetFile.length()
             )
-        } catch (_: Throwable) {
+        } catch (err: Throwable) {
             val cancelled = !currentCoroutineContext().job.isActive
+            if (!cancelled && err is InsufficientStorageException) _storageFailures.tryEmit(episode)
             // Cleanup must run even though the coroutine may already be cancelled.
             withContext(NonCancellable) {
                 tempFile.delete()
@@ -173,6 +195,14 @@ class EpisodeDownloadManager(
         }
     }
 
+    /** Throws when writing [additionalBytes] more would leave less than [reservedBytes] free. */
+    private fun requireFreeSpace(additionalBytes: Long) {
+        val free = availableBytes(episodesDir())
+        if (free - additionalBytes < reservedBytes) {
+            throw InsufficientStorageException(needed = additionalBytes + reservedBytes, available = free)
+        }
+    }
+
     private fun allDirs(): List<File> = listOf(episodesDir()) + legacyDirs.filter { it.exists() }
 
     private suspend fun Job.cancelAndJoinSafely() {
@@ -189,6 +219,11 @@ class EpisodeDownloadManager(
     }
 
     companion object {
+        /** 200 MB: enough headroom for the system and other apps. */
+        const val DEFAULT_RESERVED_BYTES = 200L * 1024 * 1024
+
+        private const val SPACE_CHECK_INTERVAL_BYTES = 8L * 1024 * 1024
+
         /** File extension taken from the last path segment of [audioUrl]; `mp3` when there is none. */
         fun fileExtensionFor(audioUrl: String): String {
             val lastSegment = audioUrl.toHttpUrlOrNull()?.pathSegments?.lastOrNull()
@@ -200,3 +235,6 @@ class EpisodeDownloadManager(
         }
     }
 }
+
+class InsufficientStorageException(val needed: Long, val available: Long) :
+    IOException("Not enough storage: need $needed bytes, $available available")

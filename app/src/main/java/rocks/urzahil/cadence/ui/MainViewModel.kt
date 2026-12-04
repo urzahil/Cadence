@@ -91,6 +91,11 @@ class MainViewModel(
     init {
         playbackController.connect()
         runStartupTasksOnce()
+        viewModelScope.launch {
+            repository.downloadStorageFailures.collect { episode ->
+                post("Not enough storage to download \"${episode.title}\". Free up some space and try again.")
+            }
+        }
     }
 
     /** Runs once per app process launch. Zero background OS jobs when the app is closed. */
