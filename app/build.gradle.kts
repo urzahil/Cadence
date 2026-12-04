@@ -7,7 +7,8 @@ plugins {
 
 android {
     namespace = "rocks.urzahil.cadence"
-    compileSdk = 37
+    // Current AndroidX libraries require compiling against API 37.2; targetSdk stays separate.
+    compileSdk { version = release(37) { minorApiLevel = 2 } }
 
     defaultConfig {
         applicationId = "rocks.urzahil.cadence"
