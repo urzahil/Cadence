@@ -250,8 +250,10 @@ fun EpisodeCard(
     isSelected: Boolean = false,
     inSelectionMode: Boolean = false,
     onLongClick: (() -> Unit)? = null,
-    onOpenPodcastClick: (() -> Unit)? = null
+    onOpenPodcastClick: (() -> Unit)? = null,
+    compact: Boolean = false
 ) {
+    val sectionGap = if (compact) 6.dp else 10.dp
     val episode = item.episode
     val artworkUrl = episode.artworkUrl.ifBlank { item.podcast.artworkUrl }
     val playCorner by animateDpAsState(
@@ -286,7 +288,7 @@ fun EpisodeCard(
                 onLongClick = onLongClick
             )
     ) {
-        Column(modifier = Modifier.padding(16.dp)) {
+        Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = if (compact) 10.dp else 16.dp)) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(12.dp)
@@ -389,14 +391,14 @@ fun EpisodeCard(
                 PlaybackPosition(episode.positionMs, episode.durationMs)
             }
             if (position.positionMs > 0 && position.durationMs > 0 && !episode.isPlayed) {
-                Spacer(Modifier.height(10.dp))
+                Spacer(Modifier.height(sectionGap))
                 EpisodeProgress(
                     position = position,
                     animate = isCurrentEpisode && isPlaying
                 )
             }
 
-            Spacer(Modifier.height(10.dp))
+            Spacer(Modifier.height(sectionGap))
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,

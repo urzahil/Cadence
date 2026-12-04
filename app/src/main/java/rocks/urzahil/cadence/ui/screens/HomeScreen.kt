@@ -173,7 +173,7 @@ fun HomeScreen(
                 } else {
                     LazyColumn(
                         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 16.dp),
-                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
                         modifier = Modifier.fillMaxSize()
                     ) {
                         items(items = episodes, key = { it.episode.guid }) { item ->
@@ -190,6 +190,7 @@ fun HomeScreen(
                                 onDeleteDownloadClick = { onDeleteDownload(item.episode) },
                                 onTogglePlayedClick = { onTogglePlayed(item.episode) },
                                 onOpenPodcastClick = { onOpenPodcast(item.podcast.feedUrl) },
+                                compact = true,
                                 modifier = Modifier.animateItem()
                             )
                         }

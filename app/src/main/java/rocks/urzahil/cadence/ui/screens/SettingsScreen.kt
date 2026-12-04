@@ -14,7 +14,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.BatterySaver
 import androidx.compose.material.icons.rounded.CloudDone
 import androidx.compose.material.icons.rounded.CloudSync
 import androidx.compose.material.icons.rounded.DeleteSweep
@@ -502,7 +501,7 @@ fun SettingsScreen(
                         ) {
                             Icon(Icons.Rounded.FileUpload, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.size(6.dp))
-                            Text("Import OPML")
+                            Text("Import")
                         }
                         OutlinedButton(
                             onClick = onExportOpml,
@@ -511,7 +510,7 @@ fun SettingsScreen(
                         ) {
                             Icon(Icons.Rounded.FileDownload, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.size(6.dp))
-                            Text("Export OPML")
+                            Text("Export")
                         }
                     }
                 }
@@ -556,37 +555,6 @@ fun SettingsScreen(
                         Spacer(Modifier.size(8.dp))
                         Text("Clear All Downloaded Episodes")
                     }
-                }
-            }
-
-            // Refresh & Battery Policy Card
-            ElevatedCard(
-                shape = MaterialTheme.shapes.extraLarge,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(
-                    modifier = Modifier.padding(20.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.BatterySaver,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary
-                        )
-                        Text(
-                            text = "Zero Background Polling",
-                            style = MaterialTheme.typography.titleMedium
-                        )
-                    }
-                    Text(
-                        text = "Cadence never schedules background OS sync jobs. Feeds and gPodder sync run only when you open the app or manually pull to refresh. Last refresh: ${FormatUtils.formatTimestamp(context, lastFeedRefreshEpochMs)}.",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
                 }
             }
         }
