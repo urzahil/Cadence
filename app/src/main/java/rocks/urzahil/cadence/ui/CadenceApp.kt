@@ -1,0 +1,367 @@
+package rocks.urzahil.cadence.ui
+
+import android.Manifest
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Headphones
+import androidx.compose.material.icons.rounded.Podcasts
+import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.compositeOver
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.navigation.NavGraph.Companion.findStartDestination
+import androidx.navigation.NavHostController
+import androidx.navigation.NavType
+import androidx.navigation.compose.NavHost
+import androidx.navigation.compose.composable
+import androidx.navigation.compose.currentBackStackEntryAsState
+import androidx.navigation.compose.rememberNavController
+import androidx.navigation.navArgument
+import rocks.urzahil.cadence.data.local.EpisodeEntity
+import rocks.urzahil.cadence.data.local.EpisodeWithPodcast
+import rocks.urzahil.cadence.ui.components.ConfirmDialog
+import rocks.urzahil.cadence.ui.components.MiniPlayerBar
+import rocks.urzahil.cadence.ui.components.NowPlayingSheet
+import rocks.urzahil.cadence.ui.screens.EpisodeDetailScreen
+import rocks.urzahil.cadence.ui.screens.HomeScreen
+import rocks.urzahil.cadence.ui.screens.LibraryScreen
+import rocks.urzahil.cadence.ui.screens.PodcastDetailScreen
+import rocks.urzahil.cadence.ui.screens.SettingsScreen
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+private enum class TopDestination(
+    val route: String,
+    val label: String,
+    val icon: ImageVector
+) {
+    HOME("home", "Up Next", Icons.Rounded.Headphones),
+    LIBRARY("library", "Podcasts", Icons.Rounded.Podcasts),
+    SETTINGS("settings", "Settings", Icons.Rounded.Settings)
+}
+
+private const val PODCAST_ROUTE = "podcast/{feedUrl}"
+private const val EPISODE_ROUTE = "episode/{guid}"
+
+// Navigation decodes arguments itself, so they are encoded here and never decoded again.
+private fun podcastRoute(feedUrl: String) = "podcast/${Uri.encode(feedUrl)}"
+private fun episodeRoute(guid: String) = "episode/${Uri.encode(guid)}"
+
+private fun NavHostController.navigateToTab(destination: TopDestination) {
+    navigate(destination.route) {
+        popUpTo(graph.findStartDestination().id) { saveState = true }
+        launchSingleTop = true
+        restoreState = true
+    }
+}
+
+@Composable
+fun CadenceApp(viewModel: MainViewModel) {
+    val navController = rememberNavController()
+    val snackbarHostState = remember { SnackbarHostState() }
+    val scope = rememberCoroutineScope()
+    val context = LocalContext.current
+
+    val episodes by viewModel.upNextEpisodes.collectAsStateWithLifecycle()
+    val selectedFilter by viewModel.selectedFilter.collectAsStateWithLifecycle()
+    val podcasts by viewModel.podcasts.collectAsStateWithLifecycle()
+    val isRefreshing by viewModel.isRefreshing.collectAsStateWithLifecycle()
+    val isBusy by viewModel.isBusy.collectAsStateWithLifecycle()
+    val playbackState by viewModel.playbackState.collectAsStateWithLifecycle()
+    // Kept as a State object and only read by the composables that display it,
+    // so the twice-a-second position ticks don't recompose the whole app.
+    val playbackPosition = viewModel.playbackPosition.collectAsStateWithLifecycle()
+    val gPodderConfig by viewModel.gPodderConfig.collectAsStateWithLifecycle()
+    val playbackPreferences by viewModel.playbackPreferences.collectAsStateWithLifecycle()
+    val lastRefreshEpochMs by viewModel.lastFeedRefreshEpochMs.collectAsStateWithLifecycle()
+    val downloadedBytes by viewModel.downloadedBytes.collectAsStateWithLifecycle()
+
+    var showNowPlaying by rememberSaveable { mutableStateOf(false) }
+    var pendingDeleteDownload by remember { mutableStateOf<EpisodeEntity?>(null) }
+    var askedNotificationPermission by rememberSaveable { mutableStateOf(false) }
+
+    LaunchedEffect(Unit) {
+        viewModel.messages.collect { message ->
+            val result = snackbarHostState.showSnackbar(
+                message = message.text,
+                actionLabel = message.actionLabel,
+                withDismissAction = message.actionLabel != null,
+                duration = if (message.actionLabel != null) SnackbarDuration.Long else SnackbarDuration.Short
+            )
+            if (result == SnackbarResult.ActionPerformed) message.onAction?.invoke()
+        }
+    }
+
+    // The media notification needs POST_NOTIFICATIONS on Android 13+; ask on first play,
+    // when the reason is obvious, instead of at launch.
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { /* playback works either way; the notification shows when granted */ }
+
+    val playEpisode: (EpisodeWithPodcast) -> Unit = { item ->
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            !askedNotificationPermission &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            askedNotificationPermission = true
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        viewModel.playOrToggle(item)
+    }
+    val requestDeleteDownload: (EpisodeEntity) -> Unit = { pendingDeleteDownload = it }
+
+    val importOpmlLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        // The ViewModel opens the stream itself, inside its own coroutine.
+        if (uri != null) viewModel.importOpml(uri)
+    }
+
+    val exportOpmlLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("text/x-opml")
+    ) { uri: Uri? ->
+        if (uri != null) {
+            scope.launch {
+                runCatching {
+                    val xml = viewModel.exportOpml()
+                    withContext(Dispatchers.IO) {
+                        context.contentResolver.openOutputStream(uri)?.use { out ->
+                            out.write(xml.toByteArray(Charsets.UTF_8))
+                        } ?: error("Could not open the destination file")
+                    }
+                }.onSuccess {
+                    snackbarHostState.showSnackbar("Exported OPML subscriptions")
+                }.onFailure { err ->
+                    snackbarHostState.showSnackbar("Export failed: ${err.message}")
+                }
+            }
+        }
+    }
+
+    val navBackStackEntry by navController.currentBackStackEntryAsState()
+    val currentRoute = navBackStackEntry?.destination?.route
+    val routeTab = TopDestination.entries.firstOrNull { it.route == currentRoute }
+    // Detail screens keep the tab they were opened from highlighted.
+    var lastTab by rememberSaveable { mutableStateOf(TopDestination.HOME) }
+    LaunchedEffect(routeTab) { if (routeTab != null) lastTab = routeTab }
+    val selectedTab = routeTab ?: lastTab
+
+    Scaffold(
+        snackbarHost = { SnackbarHost(snackbarHostState) },
+        bottomBar = {
+            Column {
+                if (playbackState.currentEpisode != null) {
+                    MiniPlayerBar(
+                        playbackState = playbackState,
+                        position = playbackPosition,
+                        onTogglePlayPause = viewModel::togglePlayPause,
+                        onOpenNowPlaying = { showNowPlaying = true },
+                        onDismiss = {
+                            showNowPlaying = false
+                            viewModel.stopPlayback()
+                        }
+                    )
+                }
+                NavigationBar(
+                    containerColor = MaterialTheme.colorScheme.primaryContainer
+                        .copy(alpha = 0.28f)
+                        .compositeOver(MaterialTheme.colorScheme.surfaceContainer)
+                ) {
+                    TopDestination.entries.forEach { destination ->
+                        NavigationBarItem(
+                            selected = selectedTab == destination,
+                            onClick = {
+                                if (selectedTab == destination) {
+                                    // Re-selecting a tab returns to its root.
+                                    if (!navController.popBackStack(destination.route, inclusive = false)) {
+                                        navController.navigateToTab(destination)
+                                    }
+                                } else {
+                                    navController.navigateToTab(destination)
+                                }
+                            },
+                            icon = { Icon(destination.icon, contentDescription = null) },
+                            label = { Text(destination.label) }
+                        )
+                    }
+                }
+            }
+        }
+    ) { innerPadding ->
+        NavHost(
+            navController = navController,
+            startDestination = TopDestination.HOME.route,
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+        ) {
+            composable(TopDestination.HOME.route) {
+                HomeScreen(
+                    episodes = episodes,
+                    selectedFilter = selectedFilter,
+                    isRefreshing = isRefreshing,
+                    lastRefreshEpochMs = lastRefreshEpochMs,
+                    playbackState = playbackState,
+                    playbackPosition = playbackPosition,
+                    onSelectFilter = viewModel::setFilter,
+                    onRefresh = { viewModel.refreshAll(isStartup = false) },
+                    onOpenEpisode = { navController.navigate(episodeRoute(it)) },
+                    onPlayEpisode = playEpisode,
+                    onDownloadEpisode = viewModel::downloadEpisode,
+                    onCancelDownload = viewModel::cancelDownload,
+                    onDeleteDownload = requestDeleteDownload,
+                    onTogglePlayed = viewModel::togglePlayed,
+                    onOpenPodcast = { navController.navigate(podcastRoute(it)) },
+                    onGoToLibrary = { navController.navigateToTab(TopDestination.LIBRARY) }
+                )
+            }
+
+            composable(TopDestination.LIBRARY.route) {
+                LibraryScreen(
+                    podcasts = podcasts,
+                    isRefreshing = isRefreshing,
+                    isBusy = isBusy,
+                    onRefresh = { viewModel.refreshAll(isStartup = false) },
+                    onSubscribeFeed = viewModel::subscribeToFeed,
+                    onOpenPodcast = { navController.navigate(podcastRoute(it)) },
+                    onMarkPodcastsPlayed = viewModel::markPodcastsPlayed
+                )
+            }
+
+            composable(TopDestination.SETTINGS.route) {
+                SettingsScreen(
+                    gPodderConfig = gPodderConfig,
+                    playbackPreferences = playbackPreferences,
+                    lastFeedRefreshEpochMs = lastRefreshEpochMs,
+                    downloadedBytes = downloadedBytes,
+                    isRefreshing = isRefreshing,
+                    isBusy = isBusy,
+                    onSetSkipBackward = viewModel::setSkipBackwardSec,
+                    onSetSkipForward = viewModel::setSkipForwardSec,
+                    onSetAutoDownloadNewEpisodes = viewModel::setAutoDownloadNewEpisodes,
+                    onSetAutoDownloadUnmeteredOnly = viewModel::setAutoDownloadUnmeteredOnly,
+                    onSetAutoDeletePlayedDownloads = viewModel::setAutoDeletePlayedDownloads,
+                    onSetAutoDeletePlayedHours = viewModel::setAutoDeletePlayedHours,
+                    onConnectGPodder = viewModel::connectGPodder,
+                    onDisconnectGPodder = viewModel::disconnectGPodder,
+                    onSyncNow = { viewModel.refreshAll(isStartup = false) },
+                    onImportOpml = {
+                        importOpmlLauncher.launch(arrayOf("text/xml", "application/xml", "text/x-opml", "*/*"))
+                    },
+                    onExportOpml = { exportOpmlLauncher.launch("cadence-podcasts.opml") },
+                    onClearAllDownloads = viewModel::clearAllDownloads
+                )
+            }
+
+            composable(
+                route = PODCAST_ROUTE,
+                arguments = listOf(navArgument("feedUrl") { type = NavType.StringType })
+            ) { entry ->
+                val feedUrl = entry.arguments?.getString("feedUrl").orEmpty()
+                // Remembered per feed: a new Flow on every recomposition would re-query the DB.
+                val podcastFlow = remember(feedUrl) { viewModel.observePodcast(feedUrl) }
+                val episodesFlow = remember(feedUrl) { viewModel.observeEpisodesForPodcast(feedUrl) }
+                val podcast by podcastFlow.collectAsStateWithLifecycle(initialValue = null)
+                val podcastEpisodes by episodesFlow.collectAsStateWithLifecycle(initialValue = emptyList())
+
+                PodcastDetailScreen(
+                    podcast = podcast,
+                    episodes = podcastEpisodes,
+                    playbackState = playbackState,
+                    playbackPosition = playbackPosition,
+                    onBack = { navController.popBackStack() },
+                    onUnsubscribe = {
+                        viewModel.unsubscribeFromFeed(feedUrl) { navController.popBackStack() }
+                    },
+                    onOpenEpisode = { navController.navigate(episodeRoute(it)) },
+                    onPlayEpisode = playEpisode,
+                    onDownloadEpisode = viewModel::downloadEpisode,
+                    onCancelDownload = viewModel::cancelDownload,
+                    onDeleteDownload = requestDeleteDownload,
+                    onTogglePlayed = viewModel::togglePlayed,
+                    onMarkEpisodesPlayed = { selected -> viewModel.markEpisodesPlayed(selected, isPlayed = true) }
+                )
+            }
+
+            composable(
+                route = EPISODE_ROUTE,
+                arguments = listOf(navArgument("guid") { type = NavType.StringType })
+            ) { entry ->
+                val guid = entry.arguments?.getString("guid").orEmpty()
+                val episodeFlow = remember(guid) { viewModel.observeEpisode(guid) }
+                val item by episodeFlow.collectAsStateWithLifecycle(initialValue = null)
+
+                EpisodeDetailScreen(
+                    item = item,
+                    playbackState = playbackState,
+                    playbackPosition = playbackPosition,
+                    onBack = { navController.popBackStack() },
+                    onOpenPodcast = { navController.navigate(podcastRoute(it)) },
+                    onPlayEpisode = playEpisode,
+                    onDownloadEpisode = viewModel::downloadEpisode,
+                    onCancelDownload = viewModel::cancelDownload,
+                    onDeleteDownload = requestDeleteDownload,
+                    onTogglePlayed = viewModel::togglePlayed
+                )
+            }
+        }
+    }
+
+    if (showNowPlaying && playbackState.currentEpisode != null) {
+        NowPlayingSheet(
+            playbackState = playbackState,
+            position = playbackPosition,
+            skipBackwardSec = playbackPreferences.skipBackwardSec,
+            skipForwardSec = playbackPreferences.skipForwardSec,
+            onDismiss = { showNowPlaying = false },
+            onTogglePlayPause = viewModel::togglePlayPause,
+            onSeekTo = viewModel::seekTo,
+            onSkipBackward = viewModel::skipBackward,
+            onSkipForward = viewModel::skipForward,
+            onSetSpeed = viewModel::setPlaybackSpeed,
+            onDownloadEpisode = viewModel::downloadEpisode,
+            onCancelDownload = viewModel::cancelDownload,
+            onDeleteDownload = requestDeleteDownload
+        )
+    }
+
+    pendingDeleteDownload?.let { episode ->
+        ConfirmDialog(
+            title = "Delete download?",
+            text = "\"${episode.title}\" will be removed from this device. You can still stream it.",
+            confirmLabel = "Delete",
+            onConfirm = { viewModel.deleteDownload(episode) },
+            onDismiss = { pendingDeleteDownload = null }
+        )
+    }
+}

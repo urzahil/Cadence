@@ -6,15 +6,31 @@ plugins {
 }
 
 android {
-    namespace = "com.cadence.podcast"
-    compileSdk = 37
+    namespace = "rocks.urzahil.cadence"
+    // Current AndroidX libraries require compiling against API 37.2; targetSdk stays separate.
+    compileSdk { version = release(37) { minorApiLevel = 2 } }
 
     defaultConfig {
-        applicationId = "com.cadence.podcast"
+        applicationId = "rocks.urzahil.cadence"
         minSdk = 26
         targetSdk = 36
+        // Must increase with every APK handed out, or installs refuse it as an update.
         versionCode = 1
         versionName = "1.0.0"
+    }
+
+    signingConfigs {
+        // CI restores the keystore and passes its location and passwords through the environment.
+        val keystorePath = System.getenv("KEYSTORE_PATH") ?: "${rootDir}/my-upload-key.jks"
+        val releaseKeystore = file(keystorePath)
+        if (releaseKeystore.exists()) {
+            create("release") {
+                storeFile = releaseKeystore
+                storePassword = System.getenv("STORE_PASSWORD")
+                keyAlias = System.getenv("KEY_ALIAS")?.takeIf { it.isNotBlank() } ?: "upload"
+                keyPassword = System.getenv("KEY_PASSWORD")
+            }
+        }
     }
 
     buildTypes {
@@ -25,6 +41,8 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
+            // Never fall back to the debug key: without a release keystore the APK stays unsigned.
+            signingConfig = signingConfigs.findByName("release")
         }
     }
 
@@ -38,7 +56,22 @@ android {
     }
 
     testOptions {
-        unitTests.isIncludeAndroidResources = true
+        unitTests {
+            isIncludeAndroidResources = true
+            all { test ->
+                // Robolectric downloads its android-all jars at test time; let CI point it at a
+                // mirror instead of the rate-limited Maven Central.
+                System.getenv("MAVEN_CENTRAL_MIRROR")?.takeIf { it.isNotBlank() }?.let {
+                    test.systemProperty("robolectric.dependency.repo.url", it)
+                    test.systemProperty("robolectric.dependency.repo.id", "ci-mirror")
+                }
+            }
+        }
+    }
+
+    dependenciesInfo {
+        includeInApk = false
+        includeInBundle = true
     }
 }
 

@@ -1,0 +1,202 @@
+package rocks.urzahil.cadence.data.download
+
+import rocks.urzahil.cadence.data.local.DownloadState
+import rocks.urzahil.cadence.data.local.EpisodeDao
+import rocks.urzahil.cadence.data.local.EpisodeEntity
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.job
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import java.io.File
+import java.io.FileOutputStream
+import java.security.MessageDigest
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+
+/**
+ * Downloads episodes into [downloadDir] (an app-private, non-backed-up directory).
+ * Downloads run only while the app process is alive; interrupted downloads are reset by
+ * [reconcile] on the next start.
+ */
+class EpisodeDownloadManager(
+    private val downloadDir: File,
+    private val okHttpClient: OkHttpClient,
+    private val episodeDao: EpisodeDao,
+    /** Directories used by older versions; still scanned so old downloads keep working and get cleaned. */
+    private val legacyDirs: List<File> = emptyList(),
+    maxConcurrentDownloads: Int = 3
+) {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val activeDownloads = ConcurrentHashMap<String, Job>()
+    private val downloadPermits = Semaphore(maxConcurrentDownloads)
+
+    private fun episodesDir(): File = downloadDir.apply { mkdirs() }
+
+    fun isDownloading(guid: String): Boolean = activeDownloads.containsKey(guid)
+
+    fun downloadEpisode(episode: EpisodeEntity) {
+        // Registered before it starts, atomically, so a fast-finishing job can't leave a stale
+        // entry behind and two quick taps can't start two downloads.
+        val job = scope.launch(start = CoroutineStart.LAZY) { runDownload(episode) }
+        if (activeDownloads.putIfAbsent(episode.guid, job) != null) {
+            job.cancel()
+            return
+        }
+        job.invokeOnCompletion { activeDownloads.remove(episode.guid, job) }
+        job.start()
+    }
+
+    private suspend fun runDownload(episode: EpisodeEntity) {
+        val targetFile = fileForEpisode(episode)
+        val tempFile = File(episodesDir(), "${targetFile.name}.part")
+        try {
+            episodeDao.updateDownloadState(episode.guid, DownloadState.DOWNLOADING, 0f, null, 0L)
+            downloadPermits.withPermit {
+                val call = okHttpClient.newCall(Request.Builder().url(episode.audioUrl).build())
+                // Abort the blocking socket read as soon as the coroutine is cancelled.
+                val cancelHandle = currentCoroutineContext().job.invokeOnCompletion { call.cancel() }
+                try {
+                    call.execute().use { response ->
+                        if (!response.isSuccessful) throw IllegalStateException("Download HTTP ${response.code}")
+                        val body = response.body ?: throw IllegalStateException("Empty download body")
+                        val totalBytes = body.contentLength()
+                        var downloadedBytes = 0L
+                        var lastReportedProgress = -1f
+
+                        body.byteStream().use { input ->
+                            FileOutputStream(tempFile).use { output ->
+                                val buffer = ByteArray(16 * 1024)
+                                while (true) {
+                                    currentCoroutineContext().ensureActive()
+                                    val read = input.read(buffer)
+                                    if (read == -1) break
+                                    output.write(buffer, 0, read)
+                                    downloadedBytes += read
+                                    if (totalBytes > 0) {
+                                        val progress = (downloadedBytes.toFloat() / totalBytes).coerceIn(0f, 1f)
+                                        if (progress - lastReportedProgress >= 0.03f) {
+                                            lastReportedProgress = progress
+                                            episodeDao.updateDownloadState(
+                                                episode.guid, DownloadState.DOWNLOADING, progress, null, downloadedBytes
+                                            )
+                                        }
+                                    }
+                                }
+                                output.flush()
+                            }
+                        }
+                    }
+                } finally {
+                    cancelHandle.dispose()
+                }
+            }
+            currentCoroutineContext().ensureActive()
+            if (targetFile.exists()) targetFile.delete()
+            if (!tempFile.renameTo(targetFile)) {
+                tempFile.copyTo(targetFile, overwrite = true)
+                tempFile.delete()
+            }
+            episodeDao.updateDownloadState(
+                episode.guid, DownloadState.DOWNLOADED, 1f, targetFile.absolutePath, targetFile.length()
+            )
+        } catch (_: Throwable) {
+            val cancelled = !currentCoroutineContext().job.isActive
+            // Cleanup must run even though the coroutine may already be cancelled.
+            withContext(NonCancellable) {
+                tempFile.delete()
+                episodeDao.updateDownloadState(
+                    episode.guid,
+                    if (cancelled) DownloadState.NONE else DownloadState.FAILED,
+                    0f,
+                    null,
+                    0L
+                )
+            }
+            // Deliberately not rethrown: a cancelled call surfaces as an IOException, and
+            // rethrowing it from this supervisor scope would reach the uncaught-exception handler.
+        }
+    }
+
+    /** Cancels a running download. Its state is reset to NONE by the download's own cleanup. */
+    fun cancelDownload(guid: String) {
+        activeDownloads[guid]?.cancel()
+    }
+
+    suspend fun deleteDownload(episode: EpisodeEntity) {
+        activeDownloads[episode.guid]?.cancelAndJoinSafely()
+        episode.localFilePath?.let { path -> runCatching { File(path).delete() } }
+        episodeDao.updateDownloadState(episode.guid, DownloadState.NONE, 0f, null, 0L)
+    }
+
+    suspend fun clearAllDownloads() {
+        activeDownloads.values.toList().forEach { it.cancelAndJoinSafely() }
+        episodeDao.getDownloadedEpisodes().forEach { episode ->
+            episode.localFilePath?.let { runCatching { File(it).delete() } }
+            episodeDao.updateDownloadState(episode.guid, DownloadState.NONE, 0f, null, 0L)
+        }
+        episodeDao.resetInterruptedDownloads()
+        allDirs().forEach { dir -> dir.listFiles()?.forEach { runCatching { it.delete() } } }
+    }
+
+    /**
+     * Run once at startup: resets downloads interrupted by process death, drops DOWNLOADED
+     * rows whose file is gone (e.g. after a backup restore) and deletes orphaned files.
+     */
+    suspend fun reconcile() {
+        if (activeDownloads.isEmpty()) episodeDao.resetInterruptedDownloads()
+        val referenced = mutableSetOf<String>()
+        episodeDao.getDownloadedEpisodes().forEach { episode ->
+            val path = episode.localFilePath
+            if (path == null || !File(path).exists()) {
+                episodeDao.updateDownloadState(episode.guid, DownloadState.NONE, 0f, null, 0L)
+            } else {
+                referenced += File(path).absolutePath
+            }
+        }
+        if (activeDownloads.isNotEmpty()) return
+        allDirs().forEach { dir ->
+            dir.listFiles()?.forEach { file ->
+                if (file.absolutePath !in referenced) runCatching { file.delete() }
+            }
+        }
+    }
+
+    private fun allDirs(): List<File> = listOf(episodesDir()) + legacyDirs.filter { it.exists() }
+
+    private suspend fun Job.cancelAndJoinSafely() {
+        cancel()
+        withContext(NonCancellable) { join() }
+    }
+
+    private fun fileForEpisode(episode: EpisodeEntity): File {
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest(episode.guid.toByteArray())
+            .joinToString("") { "%02x".format(it) }
+            .take(24)
+        return File(episodesDir(), "$digest.${fileExtensionFor(episode.audioUrl)}")
+    }
+
+    companion object {
+        /** File extension taken from the last path segment of [audioUrl]; `mp3` when there is none. */
+        fun fileExtensionFor(audioUrl: String): String {
+            val lastSegment = audioUrl.toHttpUrlOrNull()?.pathSegments?.lastOrNull()
+                ?: audioUrl.substringBefore('?').substringBefore('#').substringAfterLast('/')
+            val ext = lastSegment.substringAfterLast('.', missingDelimiterValue = "")
+                .lowercase(Locale.US)
+                .filter { it.isLetterOrDigit() }
+            return if (ext.isNotEmpty() && ext.length <= 5) ext else "mp3"
+        }
+    }
+}
