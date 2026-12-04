@@ -94,6 +94,7 @@ fun CadenceApp(viewModel: MainViewModel) {
     val episodes by viewModel.upNextEpisodes.collectAsStateWithLifecycle()
     val selectedFilter by viewModel.selectedFilter.collectAsStateWithLifecycle()
     val podcasts by viewModel.podcasts.collectAsStateWithLifecycle()
+    val podcastListLayout by viewModel.podcastListLayout.collectAsStateWithLifecycle()
     val isRefreshing by viewModel.isRefreshing.collectAsStateWithLifecycle()
     val isBusy by viewModel.isBusy.collectAsStateWithLifecycle()
     val playbackState by viewModel.playbackState.collectAsStateWithLifecycle()
@@ -249,12 +250,14 @@ fun CadenceApp(viewModel: MainViewModel) {
             composable(TopDestination.LIBRARY.route) {
                 LibraryScreen(
                     podcasts = podcasts,
+                    layout = podcastListLayout,
                     isRefreshing = isRefreshing,
                     isBusy = isBusy,
                     onRefresh = { viewModel.refreshAll(isStartup = false) },
                     onSubscribeFeed = viewModel::subscribeToFeed,
                     onOpenPodcast = { navController.navigate(podcastRoute(it)) },
-                    onMarkPodcastsPlayed = viewModel::markPodcastsPlayed
+                    onMarkPodcastsPlayed = viewModel::markPodcastsPlayed,
+                    onChangeLayout = viewModel::setPodcastListLayout
                 )
             }
 

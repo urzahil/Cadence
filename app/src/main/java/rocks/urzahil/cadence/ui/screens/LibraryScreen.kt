@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.aspectRatio
@@ -17,15 +18,20 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.items as gridItems
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ViewList
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DoneAll
+import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.RssFeed
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -63,18 +69,21 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import rocks.urzahil.cadence.data.local.PodcastEntity
+import rocks.urzahil.cadence.data.preferences.PodcastListLayout
 import rocks.urzahil.cadence.ui.components.PodcastArtwork
 import rocks.urzahil.cadence.ui.components.SelectionActionBar
 
 @Composable
 fun LibraryScreen(
     podcasts: List<PodcastEntity>,
+    layout: PodcastListLayout,
     isRefreshing: Boolean,
     isBusy: Boolean,
     onRefresh: () -> Unit,
     onSubscribeFeed: (url: String, onResult: (error: String?) -> Unit) -> Unit,
     onOpenPodcast: (String) -> Unit,
     onMarkPodcastsPlayed: (feedUrls: List<String>) -> Unit,
+    onChangeLayout: (PodcastListLayout) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val pullState = rememberPullToRefreshState()
@@ -112,6 +121,21 @@ fun LibraryScreen(
                     if (inSelectionMode) {
                         IconButton(onClick = { selectedFeeds = emptySet() }) {
                             Icon(Icons.Rounded.Close, contentDescription = "Clear selection")
+                        }
+                    }
+                },
+                actions = {
+                    if (!inSelectionMode && podcasts.isNotEmpty()) {
+                        val showList = layout == PodcastListLayout.GRID
+                        IconButton(
+                            onClick = {
+                                onChangeLayout(if (showList) PodcastListLayout.LIST else PodcastListLayout.GRID)
+                            }
+                        ) {
+                            Icon(
+                                imageVector = if (showList) Icons.AutoMirrored.Rounded.ViewList else Icons.Rounded.GridView,
+                                contentDescription = if (showList) "Show as list" else "Show as grid"
+                            )
                         }
                     }
                 }
@@ -173,74 +197,69 @@ fun LibraryScreen(
                     }
                 }
             } else {
-                LazyVerticalGrid(
-                    columns = GridCells.Fixed(2),
-                    contentPadding = PaddingValues(
-                        start = 16.dp,
-                        end = 16.dp,
-                        top = 8.dp,
-                        bottom = if (inSelectionMode) 96.dp else 88.dp // clears the selection bar or FAB
-                    ),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                    modifier = Modifier.fillMaxSize()
-                ) {
-                    items(podcasts, key = { it.feedUrl }) { podcast ->
-                        val isSelected = podcast.feedUrl in selectedFeeds
-                        ElevatedCard(
-                            shape = MaterialTheme.shapes.large,
-                            colors = if (isSelected) {
-                                CardDefaults.elevatedCardColors(
-                                    containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
-                                )
-                            } else {
-                                CardDefaults.elevatedCardColors()
-                            },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .then(
-                                    if (isSelected) {
-                                        Modifier.border(1.5.dp, MaterialTheme.colorScheme.primary, MaterialTheme.shapes.large)
-                                    } else {
-                                        Modifier
-                                    }
-                                )
-                                .clip(MaterialTheme.shapes.large)
-                                .semantics { selected = isSelected }
-                                .combinedClickable(
-                                    onClickLabel = if (inSelectionMode) "Toggle selection" else "Open podcast",
-                                    onLongClickLabel = "Select",
-                                    onClick = {
-                                        if (inSelectionMode) toggleSelection(podcast.feedUrl) else onOpenPodcast(podcast.feedUrl)
-                                    },
-                                    onLongClick = { selectedFeeds = selectedFeeds + podcast.feedUrl }
-                                )
-                        ) {
-                            Column(modifier = Modifier.padding(10.dp)) {
-                                PodcastArtwork(
-                                    url = podcast.artworkUrl,
-                                    contentDescription = null,
-                                    cornerRadius = 18.dp,
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .aspectRatio(1f)
-                                )
-                                Spacer(Modifier.height(10.dp))
-                                Text(
-                                    text = podcast.title,
-                                    style = MaterialTheme.typography.titleSmall,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                if (podcast.author.isNotBlank()) {
-                                    Spacer(Modifier.height(2.dp))
-                                    Text(
-                                        text = podcast.author,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
+                val bottomPadding = if (inSelectionMode) 96.dp else 88.dp // clears the selection bar or FAB
+                val onCardClick = { feedUrl: String ->
+                    if (inSelectionMode) toggleSelection(feedUrl) else onOpenPodcast(feedUrl)
+                }
+                val onCardLongClick = { feedUrl: String -> selectedFeeds = selectedFeeds + feedUrl }
+
+                when (layout) {
+                    PodcastListLayout.GRID -> LazyVerticalGrid(
+                        columns = GridCells.Fixed(2),
+                        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = bottomPadding),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.fillMaxSize()
+                    ) {
+                        gridItems(podcasts, key = { it.feedUrl }) { podcast ->
+                            PodcastCard(
+                                isSelected = podcast.feedUrl in selectedFeeds,
+                                inSelectionMode = inSelectionMode,
+                                onClick = { onCardClick(podcast.feedUrl) },
+                                onLongClick = { onCardLongClick(podcast.feedUrl) }
+                            ) {
+                                Column(modifier = Modifier.padding(10.dp)) {
+                                    PodcastArtwork(
+                                        url = podcast.artworkUrl,
+                                        contentDescription = null,
+                                        cornerRadius = 18.dp,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .aspectRatio(1f)
                                     )
+                                    Spacer(Modifier.height(10.dp))
+                                    PodcastTitleAndAuthor(podcast, titleMaxLines = 2)
+                                }
+                            }
+                        }
+                    }
+
+                    PodcastListLayout.LIST -> LazyColumn(
+                        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = bottomPadding),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.fillMaxSize()
+                    ) {
+                        items(podcasts, key = { it.feedUrl }) { podcast ->
+                            PodcastCard(
+                                isSelected = podcast.feedUrl in selectedFeeds,
+                                inSelectionMode = inSelectionMode,
+                                onClick = { onCardClick(podcast.feedUrl) },
+                                onLongClick = { onCardLongClick(podcast.feedUrl) }
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.padding(8.dp)
+                                ) {
+                                    PodcastArtwork(
+                                        url = podcast.artworkUrl,
+                                        contentDescription = null,
+                                        cornerRadius = 12.dp,
+                                        modifier = Modifier.size(56.dp)
+                                    )
+                                    Spacer(Modifier.width(12.dp))
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        PodcastTitleAndAuthor(podcast, titleMaxLines = 2)
+                                    }
                                 }
                             }
                         }
@@ -279,6 +298,66 @@ fun LibraryScreen(
                     if (result == null) showAddDialog = false else error = result
                 }
             }
+        )
+    }
+}
+
+/** The selectable, long-pressable card shared by the grid and list layouts. */
+@Composable
+private fun PodcastCard(
+    isSelected: Boolean,
+    inSelectionMode: Boolean,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit,
+    content: @Composable () -> Unit
+) {
+    ElevatedCard(
+        shape = MaterialTheme.shapes.large,
+        colors = if (isSelected) {
+            CardDefaults.elevatedCardColors(
+                containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+            )
+        } else {
+            CardDefaults.elevatedCardColors()
+        },
+        modifier = Modifier
+            .fillMaxWidth()
+            .then(
+                if (isSelected) {
+                    Modifier.border(1.5.dp, MaterialTheme.colorScheme.primary, MaterialTheme.shapes.large)
+                } else {
+                    Modifier
+                }
+            )
+            .clip(MaterialTheme.shapes.large)
+            .semantics { selected = isSelected }
+            .combinedClickable(
+                onClickLabel = if (inSelectionMode) "Toggle selection" else "Open podcast",
+                onLongClickLabel = "Select",
+                onClick = onClick,
+                onLongClick = onLongClick
+            )
+    ) {
+        content()
+    }
+}
+
+@Composable
+private fun PodcastTitleAndAuthor(podcast: PodcastEntity, titleMaxLines: Int) {
+    Text(
+        text = podcast.title,
+        style = MaterialTheme.typography.titleSmall,
+        maxLines = titleMaxLines,
+        overflow = TextOverflow.Ellipsis
+    )
+    if (podcast.author.isNotBlank()) {
+        Spacer(Modifier.height(2.dp))
+        Text(
+            text = podcast.author,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
         )
     }
 }
