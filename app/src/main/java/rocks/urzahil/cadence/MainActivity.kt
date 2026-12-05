@@ -30,4 +30,10 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
+
+    override fun onStart() {
+        super.onStart()
+        // Refresh feeds and gPodder when the app returns to the foreground (throttled in the ViewModel).
+        viewModel.onAppForegrounded()
+    }
 }

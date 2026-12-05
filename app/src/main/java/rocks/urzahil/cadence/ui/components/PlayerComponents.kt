@@ -59,6 +59,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
@@ -635,6 +637,7 @@ fun MiniPlayerBar(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun NowPlayingSheet(
     playbackState: PlaybackUiState,
@@ -722,6 +725,14 @@ fun NowPlayingSheet(
                     },
                     // Unknown duration (some streams): seeking would jump to 0:00, so disable it.
                     enabled = canSeek,
+                    // Default track draws a stop-indicator dot at the end; drop it.
+                    track = { sliderState ->
+                        SliderDefaults.Track(
+                            sliderState = sliderState,
+                            enabled = canSeek,
+                            drawStopIndicator = null
+                        )
+                    },
                     modifier = Modifier
                         .fillMaxWidth()
                         .semantics { contentDescription = "Playback position" }

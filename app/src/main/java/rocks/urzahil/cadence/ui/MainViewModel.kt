@@ -25,6 +25,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -180,6 +181,21 @@ class MainViewModel(
 
     fun observeEpisode(guid: String): Flow<EpisodeWithPodcast?> = repository.observeEpisode(guid)
 
+    /**
+     * Called whenever the app comes back to the foreground. Refreshes quietly, but only if the
+     * last refresh is older than [FOREGROUND_REFRESH_MIN_INTERVAL_MS], so quick app switches,
+     * rotations and the launch itself (already covered by the startup refresh) cost nothing.
+     */
+    fun onAppForegrounded() {
+        if (_isRefreshing.value) return
+        viewModelScope.launch {
+            val lastRefresh = repository.syncPreferences.lastFeedRefreshEpochMs.first()
+            if (System.currentTimeMillis() - lastRefresh >= FOREGROUND_REFRESH_MIN_INTERVAL_MS) {
+                refreshAll(isStartup = true)
+            }
+        }
+    }
+
     fun refreshAll(isStartup: Boolean = false) {
         // Checked and set synchronously so two quick calls can't both start a refresh.
         if (_isRefreshing.value) return
@@ -197,7 +213,7 @@ class MainViewModel(
                     }
                     post(msg)
                 } else if (summary.gPodderError != null) {
-                    post("Startup sync warning: ${summary.gPodderError}")
+                    post("Sync warning: ${summary.gPodderError}")
                 }
             }.onFailure { err ->
                 post("Refresh failed: ${err.message ?: "Unknown error"}")
@@ -350,6 +366,7 @@ class MainViewModel(
 
     companion object {
         private val hasRunStartupTasks = AtomicBoolean(false)
+        private const val FOREGROUND_REFRESH_MIN_INTERVAL_MS = 15 * 60 * 1000L
 
         fun factory(
             repository: PodcastRepository,
