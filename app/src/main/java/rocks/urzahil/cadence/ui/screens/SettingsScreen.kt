@@ -1,5 +1,7 @@
 package rocks.urzahil.cadence.ui.screens
 
+import android.text.format.DateFormat
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -24,8 +26,10 @@ import androidx.compose.material.icons.rounded.FileUpload
 import androidx.compose.material.icons.rounded.LinkOff
 import androidx.compose.material.icons.rounded.PlayCircleOutline
 import androidx.compose.material.icons.rounded.Remove
+import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material.icons.rounded.Sync
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ElevatedCard
@@ -39,7 +43,10 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TimePicker
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.rememberTimePickerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -58,16 +65,21 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import rocks.urzahil.cadence.data.preferences.DailyRefreshSettings
 import rocks.urzahil.cadence.data.preferences.GPodderConfig
 import rocks.urzahil.cadence.data.preferences.PlaybackPreferences
 import rocks.urzahil.cadence.data.preferences.SyncPreferences
 import rocks.urzahil.cadence.ui.components.ConfirmDialog
 import rocks.urzahil.cadence.ui.util.FormatUtils
+import java.time.format.FormatStyle
+import java.time.format.DateTimeFormatter
+import java.time.LocalTime
 
 @Composable
 fun SettingsScreen(
     gPodderConfig: GPodderConfig,
     playbackPreferences: PlaybackPreferences,
+    dailyRefreshSettings: DailyRefreshSettings,
     downloadedBytes: Long,
     isRefreshing: Boolean,
     isGPodderBusy: Boolean,
@@ -78,6 +90,10 @@ fun SettingsScreen(
     onSetAutoDownloadUnmeteredOnly: (Boolean) -> Unit,
     onSetAutoDeletePlayedDownloads: (Boolean) -> Unit,
     onSetAutoDeletePlayedHours: (Int) -> Unit,
+    onSetDailyRefreshEnabled: (Boolean) -> Unit,
+    onSetDailyRefreshTime: (hour: Int, minute: Int) -> Unit,
+    onSetDailyRefreshUnmeteredOnly: (Boolean) -> Unit,
+    onSetDailyRefreshChargingOnly: (Boolean) -> Unit,
     onConnectGPodder: (serverUrl: String, username: String, password: String, deviceId: String) -> Unit,
     onDisconnectGPodder: () -> Unit,
     onSyncNow: () -> Unit,
@@ -351,6 +367,14 @@ fun SettingsScreen(
                     }
                 }
             }
+            DailyRefreshCard(
+                settings = dailyRefreshSettings,
+                onSetEnabled = onSetDailyRefreshEnabled,
+                onSetTime = onSetDailyRefreshTime,
+                onSetUnmeteredOnly = onSetDailyRefreshUnmeteredOnly,
+                onSetChargingOnly = onSetDailyRefreshChargingOnly
+            )
+
             // Custom gPodder v2 Sync Card
             ElevatedCard(
                 shape = MaterialTheme.shapes.extraLarge,
@@ -589,6 +613,154 @@ fun SettingsScreen(
             onConfirm = onClearAllDownloads,
             onDismiss = { confirmClearDownloads = false }
         )
+    }
+}
+
+@Composable
+private fun DailyRefreshCard(
+    settings: DailyRefreshSettings,
+    onSetEnabled: (Boolean) -> Unit,
+    onSetTime: (hour: Int, minute: Int) -> Unit,
+    onSetUnmeteredOnly: (Boolean) -> Unit,
+    onSetChargingOnly: (Boolean) -> Unit
+) {
+    val context = LocalContext.current
+    var showTimePicker by rememberSaveable { mutableStateOf(false) }
+    val formattedTime = remember(settings.hour, settings.minute) {
+        LocalTime.of(settings.hour, settings.minute)
+            .format(DateTimeFormatter.ofLocalizedTime(FormatStyle.SHORT))
+    }
+
+    ElevatedCard(
+        shape = MaterialTheme.shapes.extraLarge,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(20.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Schedule,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary
+                )
+                Column {
+                    Text(
+                        text = "Daily refresh",
+                        style = MaterialTheme.typography.titleLarge
+                    )
+                    Text(
+                        text = "Check feeds and sync gPodder once a day in the background",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+
+            SettingsSwitchRow(
+                title = "Refresh every day",
+                subtitle = "Android may run it later than the chosen time to save battery",
+                checked = settings.enabled,
+                onCheckedChange = onSetEnabled
+            )
+
+            if (settings.enabled) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable(
+                            onClickLabel = "Change refresh time",
+                            role = Role.Button,
+                            onClick = { showTimePicker = true }
+                        )
+                        .padding(start = 12.dp, top = 4.dp, bottom = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = "Time",
+                        style = MaterialTheme.typography.titleSmall
+                    )
+                    Text(
+                        text = formattedTime,
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+                SettingsSwitchRow(
+                    title = "Wi-Fi only",
+                    subtitle = "Wait for Wi-Fi or another unmetered network",
+                    checked = settings.unmeteredOnly,
+                    onCheckedChange = onSetUnmeteredOnly,
+                    indented = true
+                )
+                SettingsSwitchRow(
+                    title = "Only while charging",
+                    subtitle = "Waits until the phone is plugged in, which may delay the refresh",
+                    checked = settings.chargingOnly,
+                    onCheckedChange = onSetChargingOnly,
+                    indented = true
+                )
+            }
+        }
+    }
+
+    if (showTimePicker) {
+        val pickerState = rememberTimePickerState(
+            initialHour = settings.hour,
+            initialMinute = settings.minute,
+            is24Hour = DateFormat.is24HourFormat(context)
+        )
+        AlertDialog(
+            onDismissRequest = { showTimePicker = false },
+            title = { Text("Daily refresh time") },
+            text = { TimePicker(state = pickerState) },
+            confirmButton = {
+                TextButton(onClick = {
+                    onSetTime(pickerState.hour, pickerState.minute)
+                    showTimePicker = false
+                }) { Text("OK") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showTimePicker = false }) { Text("Cancel") }
+            }
+        )
+    }
+}
+
+@Composable
+private fun SettingsSwitchRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    indented: Boolean = false
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            // The whole row toggles, and TalkBack reads label and state as one switch.
+            .toggleable(value = checked, role = Role.Switch, onValueChange = onCheckedChange)
+            .padding(start = if (indented) 12.dp else 0.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+            Text(
+                text = title,
+                style = if (indented) MaterialTheme.typography.titleSmall else MaterialTheme.typography.titleMedium
+            )
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        Switch(checked = checked, onCheckedChange = null)
     }
 }
 

@@ -15,7 +15,8 @@ class MainActivity : ComponentActivity() {
         val container = (application as CadenceApplication).container
         MainViewModel.factory(
             repository = container.repository,
-            playbackController = container.playbackController
+            playbackController = container.playbackController,
+            dailyRefreshScheduler = container.dailyRefreshScheduler
         )
     }
 

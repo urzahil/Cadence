@@ -105,6 +105,7 @@ fun CadenceApp(viewModel: MainViewModel) {
     val playbackPosition = viewModel.playbackPosition.collectAsStateWithLifecycle()
     val gPodderConfig by viewModel.gPodderConfig.collectAsStateWithLifecycle()
     val playbackPreferences by viewModel.playbackPreferences.collectAsStateWithLifecycle()
+    val dailyRefreshSettings by viewModel.dailyRefreshSettings.collectAsStateWithLifecycle()
     val lastRefreshEpochMs by viewModel.lastFeedRefreshEpochMs.collectAsStateWithLifecycle()
     val downloadedBytes by viewModel.downloadedBytes.collectAsStateWithLifecycle()
 
@@ -267,6 +268,7 @@ fun CadenceApp(viewModel: MainViewModel) {
                 SettingsScreen(
                     gPodderConfig = gPodderConfig,
                     playbackPreferences = playbackPreferences,
+                    dailyRefreshSettings = dailyRefreshSettings,
                     downloadedBytes = downloadedBytes,
                     isRefreshing = isRefreshing,
                     isGPodderBusy = isGPodderBusy,
@@ -277,6 +279,10 @@ fun CadenceApp(viewModel: MainViewModel) {
                     onSetAutoDownloadUnmeteredOnly = viewModel::setAutoDownloadUnmeteredOnly,
                     onSetAutoDeletePlayedDownloads = viewModel::setAutoDeletePlayedDownloads,
                     onSetAutoDeletePlayedHours = viewModel::setAutoDeletePlayedHours,
+                    onSetDailyRefreshEnabled = viewModel::setDailyRefreshEnabled,
+                    onSetDailyRefreshTime = viewModel::setDailyRefreshTime,
+                    onSetDailyRefreshUnmeteredOnly = viewModel::setDailyRefreshUnmeteredOnly,
+                    onSetDailyRefreshChargingOnly = viewModel::setDailyRefreshChargingOnly,
                     onConnectGPodder = viewModel::connectGPodder,
                     onDisconnectGPodder = viewModel::disconnectGPodder,
                     onSyncNow = { viewModel.refreshAll(isStartup = false) },

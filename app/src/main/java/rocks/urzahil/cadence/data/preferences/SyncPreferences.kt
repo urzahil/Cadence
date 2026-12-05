@@ -56,6 +56,18 @@ data class PlaybackPreferences(
     val autoDeletePlayedHours: Int = 24
 )
 
+/** The once-a-day background refresh of feeds and gPodder. */
+data class DailyRefreshSettings(
+    val enabled: Boolean = true,
+    /** Local time of day, 24-hour clock. */
+    val hour: Int = 7,
+    val minute: Int = 0,
+    /** Wait for an unmetered network (Wi-Fi, Ethernet) instead of any connection. */
+    val unmeteredOnly: Boolean = false,
+    /** Wait until the device is charging. */
+    val chargingOnly: Boolean = false
+)
+
 /** How the subscribed podcasts are laid out on the Podcasts tab. */
 enum class PodcastListLayout {
     /** Two columns of large artwork cards. */
@@ -88,6 +100,11 @@ class SyncPreferences(
         val AUTO_DELETE_PLAYED_DOWNLOADS = booleanPreferencesKey("auto_delete_played_downloads")
         val AUTO_DELETE_PLAYED_HOURS = intPreferencesKey("auto_delete_played_hours")
         val PODCAST_LIST_LAYOUT = stringPreferencesKey("podcast_list_layout")
+        val DAILY_REFRESH_ENABLED = booleanPreferencesKey("daily_refresh_enabled")
+        val DAILY_REFRESH_HOUR = intPreferencesKey("daily_refresh_hour")
+        val DAILY_REFRESH_MINUTE = intPreferencesKey("daily_refresh_minute")
+        val DAILY_REFRESH_UNMETERED_ONLY = booleanPreferencesKey("daily_refresh_unmetered_only")
+        val DAILY_REFRESH_CHARGING_ONLY = booleanPreferencesKey("daily_refresh_charging_only")
     }
 
     /** Last stored (encrypted) password and its plain text, so unrelated writes don't decrypt again. */
@@ -135,6 +152,38 @@ class SyncPreferences(
         prefs[Keys.PODCAST_LIST_LAYOUT]
             ?.let { stored -> PodcastListLayout.entries.firstOrNull { it.name == stored } }
             ?: PodcastListLayout.GRID
+    }
+
+    val dailyRefreshSettings: Flow<DailyRefreshSettings> = dataStore.data.map { prefs ->
+        val defaults = DailyRefreshSettings()
+        DailyRefreshSettings(
+            enabled = prefs[Keys.DAILY_REFRESH_ENABLED] ?: defaults.enabled,
+            hour = prefs[Keys.DAILY_REFRESH_HOUR] ?: defaults.hour,
+            minute = prefs[Keys.DAILY_REFRESH_MINUTE] ?: defaults.minute,
+            unmeteredOnly = prefs[Keys.DAILY_REFRESH_UNMETERED_ONLY] ?: defaults.unmeteredOnly,
+            chargingOnly = prefs[Keys.DAILY_REFRESH_CHARGING_ONLY] ?: defaults.chargingOnly
+        )
+    }.distinctUntilChanged()
+
+    suspend fun getDailyRefreshSettings(): DailyRefreshSettings = dailyRefreshSettings.first()
+
+    suspend fun setDailyRefreshEnabled(enabled: Boolean) {
+        dataStore.edit { prefs -> prefs[Keys.DAILY_REFRESH_ENABLED] = enabled }
+    }
+
+    suspend fun setDailyRefreshTime(hour: Int, minute: Int) {
+        dataStore.edit { prefs ->
+            prefs[Keys.DAILY_REFRESH_HOUR] = hour.coerceIn(0, 23)
+            prefs[Keys.DAILY_REFRESH_MINUTE] = minute.coerceIn(0, 59)
+        }
+    }
+
+    suspend fun setDailyRefreshUnmeteredOnly(enabled: Boolean) {
+        dataStore.edit { prefs -> prefs[Keys.DAILY_REFRESH_UNMETERED_ONLY] = enabled }
+    }
+
+    suspend fun setDailyRefreshChargingOnly(enabled: Boolean) {
+        dataStore.edit { prefs -> prefs[Keys.DAILY_REFRESH_CHARGING_ONLY] = enabled }
     }
 
     suspend fun getGPodderConfig(): GPodderConfig = gPodderConfig.first()
