@@ -152,6 +152,9 @@ class PodcastRepository(
         downloadManager.downloadEpisode(episode)
     }
 
+    /** Waits for running downloads (e.g. auto-downloads a refresh started) to finish. */
+    suspend fun awaitActiveDownloads() = downloadManager.awaitActiveDownloads()
+
     fun cancelDownload(guid: String) {
         downloadManager.cancelDownload(guid)
     }

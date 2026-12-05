@@ -15,7 +15,8 @@ class MainActivity : ComponentActivity() {
         val container = (application as CadenceApplication).container
         MainViewModel.factory(
             repository = container.repository,
-            playbackController = container.playbackController
+            playbackController = container.playbackController,
+            dailyRefreshScheduler = container.dailyRefreshScheduler
         )
     }
 
@@ -29,5 +30,11 @@ class MainActivity : ComponentActivity() {
                 CadenceApp(viewModel = viewModel)
             }
         }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        // Refresh feeds and gPodder when the app returns to the foreground (throttled in the ViewModel).
+        viewModel.onAppForegrounded()
     }
 }

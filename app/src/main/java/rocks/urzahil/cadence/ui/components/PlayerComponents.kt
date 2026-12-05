@@ -59,6 +59,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.SliderState
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
@@ -713,8 +715,11 @@ fun NowPlayingSheet(
                 val durationMs = live.durationMs
                 val canSeek = durationMs > 0L
                 val sliderValue = scrubValue ?: live.progress
+                // State-based overload: the only one that takes a custom track.
+                val sliderState = remember { SliderState() }
+                sliderState.value = sliderValue
                 Slider(
-                    value = sliderValue,
+                    state = sliderState,
                     onValueChange = { scrubValue = it },
                     onValueChangeFinished = {
                         scrubValue?.let { onSeekTo((it * durationMs).toLong()) }
@@ -722,6 +727,14 @@ fun NowPlayingSheet(
                     },
                     // Unknown duration (some streams): seeking would jump to 0:00, so disable it.
                     enabled = canSeek,
+                    // Default track draws a stop-indicator dot at the end; drop it.
+                    track = { state ->
+                        SliderDefaults.Track(
+                            sliderState = state,
+                            enabled = canSeek,
+                            drawStopIndicator = null
+                        )
+                    },
                     modifier = Modifier
                         .fillMaxWidth()
                         .semantics { contentDescription = "Playback position" }

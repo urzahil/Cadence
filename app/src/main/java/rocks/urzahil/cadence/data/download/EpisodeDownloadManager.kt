@@ -17,6 +17,7 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.job
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
@@ -62,6 +63,15 @@ class EpisodeDownloadManager(
     private fun episodesDir(): File = downloadDir.apply { mkdirs() }
 
     fun isDownloading(guid: String): Boolean = activeDownloads.containsKey(guid)
+
+    /** Suspends until no download is running, including ones started while waiting. */
+    suspend fun awaitActiveDownloads() {
+        while (true) {
+            val jobs = activeDownloads.values.toList()
+            if (jobs.isEmpty()) return
+            jobs.joinAll()
+        }
+    }
 
     fun downloadEpisode(episode: EpisodeEntity) {
         // Registered before it starts, atomically, so a fast-finishing job can't leave a stale

@@ -8,9 +8,11 @@ import rocks.urzahil.cadence.data.local.DownloadState
 import rocks.urzahil.cadence.data.local.EpisodeEntity
 import rocks.urzahil.cadence.data.local.EpisodeWithPodcast
 import rocks.urzahil.cadence.data.local.PodcastEntity
+import rocks.urzahil.cadence.data.preferences.DailyRefreshSettings
 import rocks.urzahil.cadence.data.preferences.GPodderConfig
 import rocks.urzahil.cadence.data.preferences.PlaybackPreferences
 import rocks.urzahil.cadence.data.preferences.PodcastListLayout
+import rocks.urzahil.cadence.data.refresh.DailyRefreshScheduler
 import rocks.urzahil.cadence.data.repository.PodcastRepository
 import rocks.urzahil.cadence.data.repository.runCatchingCancellable
 import rocks.urzahil.cadence.playback.PlaybackController
@@ -25,6 +27,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -44,7 +47,8 @@ data class UiMessage(
 
 class MainViewModel(
     private val repository: PodcastRepository,
-    private val playbackController: PlaybackController
+    private val playbackController: PlaybackController,
+    private val dailyRefreshScheduler: DailyRefreshScheduler
 ) : ViewModel() {
 
     private val _selectedFilter = MutableStateFlow(EpisodeFilter.ALL)
@@ -94,6 +98,9 @@ class MainViewModel(
     val podcastListLayout: StateFlow<PodcastListLayout> = repository.syncPreferences.podcastListLayout
         .stateIn(viewModelScope, SharingStarted.Eagerly, PodcastListLayout.GRID)
 
+    val dailyRefreshSettings: StateFlow<DailyRefreshSettings> = repository.syncPreferences.dailyRefreshSettings
+        .stateIn(viewModelScope, SharingStarted.Eagerly, DailyRefreshSettings())
+
     val lastFeedRefreshEpochMs: StateFlow<Long> = repository.syncPreferences.lastFeedRefreshEpochMs
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), 0L)
 
@@ -113,7 +120,7 @@ class MainViewModel(
         }
     }
 
-    /** Runs once per app process launch. Zero background OS jobs when the app is closed. */
+    /** Runs once per app process launch. (The daily background refresh is DailyRefreshWorker.) */
     private fun runStartupTasksOnce() {
         if (hasRunStartupTasks.compareAndSet(false, true)) {
             _isRefreshing.value = true
@@ -173,12 +180,47 @@ class MainViewModel(
         }
     }
 
+    fun setDailyRefreshEnabled(enabled: Boolean) =
+        updateDailyRefresh { repository.syncPreferences.setDailyRefreshEnabled(enabled) }
+
+    fun setDailyRefreshTime(hour: Int, minute: Int) =
+        updateDailyRefresh { repository.syncPreferences.setDailyRefreshTime(hour, minute) }
+
+    fun setDailyRefreshUnmeteredOnly(enabled: Boolean) =
+        updateDailyRefresh { repository.syncPreferences.setDailyRefreshUnmeteredOnly(enabled) }
+
+    fun setDailyRefreshChargingOnly(enabled: Boolean) =
+        updateDailyRefresh { repository.syncPreferences.setDailyRefreshChargingOnly(enabled) }
+
+    /** Saves a daily refresh setting, then re-queues the job with the stored settings. */
+    private fun updateDailyRefresh(save: suspend () -> Unit) {
+        viewModelScope.launch {
+            save()
+            dailyRefreshScheduler.reschedule(repository.syncPreferences.getDailyRefreshSettings())
+        }
+    }
+
     fun observePodcast(feedUrl: String): Flow<PodcastEntity?> = repository.observePodcast(feedUrl)
 
     fun observeEpisodesForPodcast(feedUrl: String): Flow<List<EpisodeWithPodcast>> =
         repository.observeEpisodesForPodcast(feedUrl)
 
     fun observeEpisode(guid: String): Flow<EpisodeWithPodcast?> = repository.observeEpisode(guid)
+
+    /**
+     * Called whenever the app comes back to the foreground. Refreshes quietly, but only if the
+     * last refresh is older than [FOREGROUND_REFRESH_MIN_INTERVAL_MS], so quick app switches,
+     * rotations and the launch itself (already covered by the startup refresh) cost nothing.
+     */
+    fun onAppForegrounded() {
+        if (_isRefreshing.value) return
+        viewModelScope.launch {
+            val lastRefresh = repository.syncPreferences.lastFeedRefreshEpochMs.first()
+            if (System.currentTimeMillis() - lastRefresh >= FOREGROUND_REFRESH_MIN_INTERVAL_MS) {
+                refreshAll(isStartup = true)
+            }
+        }
+    }
 
     fun refreshAll(isStartup: Boolean = false) {
         // Checked and set synchronously so two quick calls can't both start a refresh.
@@ -197,7 +239,7 @@ class MainViewModel(
                     }
                     post(msg)
                 } else if (summary.gPodderError != null) {
-                    post("Startup sync warning: ${summary.gPodderError}")
+                    post("Sync warning: ${summary.gPodderError}")
                 }
             }.onFailure { err ->
                 post("Refresh failed: ${err.message ?: "Unknown error"}")
@@ -350,14 +392,16 @@ class MainViewModel(
 
     companion object {
         private val hasRunStartupTasks = AtomicBoolean(false)
+        private const val FOREGROUND_REFRESH_MIN_INTERVAL_MS = 15 * 60 * 1000L
 
         fun factory(
             repository: PodcastRepository,
-            playbackController: PlaybackController
+            playbackController: PlaybackController,
+            dailyRefreshScheduler: DailyRefreshScheduler
         ): ViewModelProvider.Factory = object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
             override fun <T : ViewModel> create(modelClass: Class<T>): T {
-                return MainViewModel(repository, playbackController) as T
+                return MainViewModel(repository, playbackController, dailyRefreshScheduler) as T
             }
         }
     }

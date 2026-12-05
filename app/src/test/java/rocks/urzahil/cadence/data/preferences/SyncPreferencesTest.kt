@@ -47,6 +47,18 @@ class SyncPreferencesTest {
     }
 
     @Test
+    fun dailyRefreshDefaultsToSevenAmWithoutConditionsAndPersists() = runBlocking {
+        val prefs = testSyncPreferences(tmp.newFolder())
+        assertEquals(DailyRefreshSettings(true, 7, 0, unmeteredOnly = false, chargingOnly = false), prefs.getDailyRefreshSettings())
+
+        prefs.setDailyRefreshTime(hour = 25, minute = 30)
+        prefs.setDailyRefreshUnmeteredOnly(true)
+        prefs.setDailyRefreshChargingOnly(true)
+        prefs.setDailyRefreshEnabled(false)
+        assertEquals(DailyRefreshSettings(false, 23, 30, unmeteredOnly = true, chargingOnly = true), prefs.getDailyRefreshSettings())
+    }
+
+    @Test
     fun blankDeviceIdIsReplacedWithAGeneratedOne() = runBlocking {
         val prefs = testSyncPreferences(tmp.newFolder())
         prefs.saveGPodderCredentials("https://gpodder.net", "jane", "pw", "  ")

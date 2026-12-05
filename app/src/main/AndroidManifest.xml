@@ -38,7 +38,7 @@
             Media3 foreground playback service.
             Runs ONLY while audio is actively playing or paused in a media session so
             playback continues with the screen off or the app minimized.
-            There are NO background sync jobs, WorkManager tasks, or alarms in this app.
+            The only background job is the optional daily refresh (WorkManager, DailyRefreshWorker).
         -->
         <service
             android:name=".playback.PlaybackService"

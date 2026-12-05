@@ -6,6 +6,7 @@ import rocks.urzahil.cadence.data.gpodder.GPodderClient
 import rocks.urzahil.cadence.data.local.CadenceDatabase
 import rocks.urzahil.cadence.data.network.UserAgentInterceptor
 import rocks.urzahil.cadence.data.preferences.SyncPreferences
+import rocks.urzahil.cadence.data.refresh.DailyRefreshScheduler
 import rocks.urzahil.cadence.data.repository.PodcastRepository
 import rocks.urzahil.cadence.data.rss.RssFeedParser
 import rocks.urzahil.cadence.playback.PlaybackController
@@ -13,6 +14,10 @@ import coil3.ImageLoader
 import coil3.PlatformContext
 import coil3.SingletonImageLoader
 import coil3.network.okhttp.OkHttpNetworkFetcherFactory
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
 import java.io.File
 import java.util.concurrent.TimeUnit
@@ -45,6 +50,9 @@ class AppContainer(application: Application) {
         downloadManager = downloadManager,
         syncPreferences = syncPreferences
     )
+    val dailyRefreshScheduler: DailyRefreshScheduler = DailyRefreshScheduler(application)
+    /** For app-wide work that must outlive any screen. */
+    val applicationScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     val playbackController: PlaybackController = PlaybackController(
         context = application,
         repository = repository
@@ -58,6 +66,11 @@ class CadenceApplication : Application(), SingletonImageLoader.Factory {
     override fun onCreate() {
         super.onCreate()
         container = AppContainer(this)
+        // Re-queues the daily refresh if nothing is queued (first launch, or the chain was lost).
+        container.applicationScope.launch {
+            val settings = container.syncPreferences.getDailyRefreshSettings()
+            container.dailyRefreshScheduler.ensureScheduled(settings)
+        }
     }
 
     override fun newImageLoader(context: PlatformContext): ImageLoader =
