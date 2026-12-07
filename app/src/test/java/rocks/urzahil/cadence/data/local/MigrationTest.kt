@@ -117,4 +117,20 @@ class MigrationTest {
             database.close()
         }
     }
+
+    @Test
+    fun migratedPodcastsStartWithoutHttpValidators() = runBlocking {
+        createVersion2Database()
+
+        val database = CadenceDatabase.create(context, dbName)
+        try {
+            val podcast = database.podcastDao().getPodcast("https://example.com/feed.xml")
+            assertNotNull(podcast)
+            // Null, so the first refresh after the upgrade asks unconditionally and fills them.
+            assertNull(podcast!!.etag)
+            assertNull(podcast.lastModified)
+        } finally {
+            database.close()
+        }
+    }
 }

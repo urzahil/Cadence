@@ -242,8 +242,38 @@ class PodcastRepositoryTest {
         repository.unsubscribeFromFeed(feedUrl)
 
         assertFalse(audioFile.exists())
-        assertEquals(DownloadState.NONE, database.episodeDao().getEpisode(ep1)!!.downloadState)
         assertTrue(database.podcastDao().getSubscribedPodcasts().isEmpty())
+    }
+
+    // The show's own row stays (unsubscribed), so the detail screen can offer it again; its
+    // episodes go, rather than sitting in the database for the life of the install.
+    @Test
+    fun unsubscribeRemovesTheShowsEpisodes() = runBlocking {
+        serveFeed("/feed.xml", "Show", twoEpisodes)
+        val feedUrl = url("/feed.xml")
+        repository.subscribeToFeed(feedUrl)
+        assertEquals(2, database.episodeDao().getEpisodesForFeed(feedUrl).size)
+
+        repository.unsubscribeFromFeed(feedUrl)
+
+        assertTrue(database.episodeDao().getEpisodesForFeed(feedUrl).isEmpty())
+        assertFalse(database.podcastDao().getPodcast(feedUrl)!!.isSubscribed)
+    }
+
+    // Re-subscribing re-reads the feed, so the show comes back; its old progress does not.
+    @Test
+    fun resubscribingStartsTheShowFresh() = runBlocking {
+        serveFeed("/feed.xml", "Show", twoEpisodes)
+        val feedUrl = url("/feed.xml")
+        repository.subscribeToFeed(feedUrl)
+        val ep1 = episodeKey(feedUrl, "ep-1")
+        repository.recordPlaybackProgress(ep1, 300_000, 3_600_000, 0, queueGPodderAction = false)
+        repository.unsubscribeFromFeed(feedUrl)
+
+        repository.subscribeToFeed(feedUrl)
+
+        assertEquals(2, database.episodeDao().getEpisodesForFeed(feedUrl).size)
+        assertEquals(0L, database.episodeDao().getEpisode(ep1)!!.positionMs)
     }
 
     @Test
@@ -443,6 +473,102 @@ class PodcastRepositoryTest {
         assertTrue(database.pendingActionDao().getAllActions().isEmpty())
         assertTrue(database.pendingActionDao().getSubscriptionChanges().isEmpty())
         assertFalse(prefs.getGPodderConfig().isConfigured)
+    }
+
+    // Regression: every refresh re-downloaded and re-parsed every feed in full.
+    @Test
+    fun unchangedFeedIsFetchedConditionallyAndKeptAsIs() = runBlocking {
+        val baseUrl = server.url("/").toString().trimEnd('/')
+        routes["GET /feed.xml"] = {
+            MockResponse()
+                .setHeader("ETag", "\"v1\"")
+                .setBody(TestFeeds.rss(baseUrl, "Show", twoEpisodes))
+        }
+        val feedUrl = url("/feed.xml")
+        repository.subscribeToFeed(feedUrl)
+        assertEquals(2, database.episodeDao().getEpisodesForFeed(feedUrl).size)
+
+        routes["GET /feed.xml"] = { MockResponse().setResponseCode(304) }
+        val summary = repository.refreshAll()
+
+        // A 304 means "what you have is current", so it counts as refreshed and changes nothing.
+        assertEquals(1, summary.feedsRefreshed)
+        assertEquals(0, summary.feedErrors)
+        assertEquals(2, database.episodeDao().getEpisodesForFeed(feedUrl).size)
+        val conditional = requests.last { it.path == "/feed.xml" }
+        assertEquals("\"v1\"", conditional.headers["If-None-Match"])
+    }
+
+    @Test
+    fun validatorsAreNotStoredForAFeedThatYieldedNoEpisodes() = runBlocking {
+        val baseUrl = server.url("/").toString().trimEnd('/')
+        routes["GET /empty.xml"] = {
+            MockResponse()
+                .setHeader("ETag", "\"v1\"")
+                .setBody(TestFeeds.rss(baseUrl, "Show", emptyList()))
+        }
+        val feedUrl = url("/empty.xml")
+        repository.subscribeToFeed(feedUrl)
+
+        // Nothing was read out of it, so the next refresh must ask unconditionally rather than
+        // be told "unchanged" for ever.
+        assertNull(database.podcastDao().getPodcast(feedUrl)!!.etag)
+        serveFeed("/empty.xml", "Show", twoEpisodes)
+        repository.refreshAll()
+
+        assertEquals(2, database.episodeDao().getEpisodesForFeed(feedUrl).size)
+        assertNull(requests.last { it.path == "/empty.xml" }.headers["If-None-Match"])
+    }
+
+    // Regression: an MP3 whose header overstates its length stops short of the 95% mark, so a
+    // finished episode stayed unplayed and sat in Up Next for good.
+    @Test
+    fun finishedEpisodeIsMarkedPlayedEvenWhenItEndsShortOfItsDuration() = runBlocking {
+        serveFeed("/feed.xml", "Show", twoEpisodes)
+        val feedUrl = url("/feed.xml")
+        repository.subscribeToFeed(feedUrl)
+        val ep = episodeKey(feedUrl, "ep-1")
+        assertTrue(repository.getUpNext().any { it.episode.guid == ep })
+
+        // The file ran out at 92% of the length its header claimed.
+        repository.recordPlaybackProgress(
+            guid = ep,
+            positionMs = 920_000,
+            durationMs = 1_000_000,
+            startedMs = 0,
+            queueGPodderAction = false,
+            markPlayed = true
+        )
+
+        assertTrue(database.episodeDao().getEpisode(ep)!!.isPlayed)
+        assertTrue(repository.getUpNext().none { it.episode.guid == ep })
+    }
+
+    // Regression: the lookup was a bare audioUrl match with LIMIT 1, so an action for an
+    // episode two shows both publish could land on whichever row was inserted first.
+    @Test
+    fun episodeActionPrefersTheFeedTheActionNames() = runBlocking {
+        val shared = "/shared.mp3"
+        val item = listOf(TestFeeds.Item(guid = "ep", title = "Ep", audioPath = shared))
+        serveFeed("/old.xml", "First show", item)
+        serveFeed("/new.xml", "Second show", item)
+        val oldUrl = url("/old.xml")
+        val newUrl = url("/new.xml")
+        repository.subscribeToFeed(oldUrl)
+        repository.subscribeToFeed(newUrl)
+        prefs.saveGPodderCredentials(url("/"), "user", "secret", "phone-1")
+        serveGPodder(episodeActions = {
+            json(
+                """{"timestamp": 200, "actions": [
+                  {"podcast": "$newUrl", "episode": "${url(shared)}", "action": "play", "timestamp": "2026-12-01T00:00:00", "started": 0, "position": 90, "total": 3600}
+                ]}"""
+            )
+        })
+
+        repository.refreshAll()
+
+        assertEquals(90_000L, database.episodeDao().getEpisode(episodeKey(newUrl, "ep"))!!.positionMs)
+        assertEquals(0L, database.episodeDao().getEpisode(episodeKey(oldUrl, "ep"))!!.positionMs)
     }
 
     private fun serveGPodder(

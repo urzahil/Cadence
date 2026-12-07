@@ -69,6 +69,12 @@ class PlaybackController(
     private var mediaController: MediaController? = null
     private var tickerJob: Job? = null
 
+    /** The in-flight [startEpisode]; see [playEpisode]. */
+    private var startEpisodeJob: Job? = null
+
+    /** The last progress save; see [awaitPendingSave]. */
+    private var persistJob: Job? = null
+
     private val _state = MutableStateFlow(PlaybackUiState())
     val state: StateFlow<PlaybackUiState> = _state.asStateFlow()
 
@@ -116,7 +122,9 @@ class PlaybackController(
             _state.update { it.copy(isBuffering = playbackState == Player.STATE_BUFFERING) }
             _position.update { it.copy(durationMs = duration) }
             if (playbackState == Player.STATE_ENDED) {
-                persistCurrent(queueGPodderAction = true, force = true)
+                // The player reached the end of the file, so the episode is played however the
+                // position compares with the duration the feed or the header claims.
+                persistCurrent(queueGPodderAction = true, force = true, markPlayed = true)
                 playNextAfterEnded()
             }
         }
@@ -171,7 +179,9 @@ class PlaybackController(
             currentGuid
                 .flatMapLatest { guid -> guid?.let { repository.observeEpisode(it) } ?: flowOf(null) }
                 .collect { live ->
-                    if (live != null && live.episode.guid == currentGuid.value) {
+                    if (live == null) {
+                        followFeedRename()
+                    } else if (live.episode.guid == currentGuid.value) {
                         _state.update { it.copy(currentEpisode = live) }
                         if (_state.value.isOfflinePlayback && live.episode.downloadState != DownloadState.DOWNLOADED) {
                             switchToStream(live)
@@ -179,6 +189,21 @@ class PlaybackController(
                     }
                 }
         }
+    }
+
+    /**
+     * The playing episode's row disappeared. A gPodder URL rewrite re-keys every episode of a
+     * feed (keys are feed-scoped), which used to leave [currentGuid] pointing at nothing: every
+     * later progress save looked up a key that no longer existed and was silently dropped.
+     * The audio URL doesn't change, so it leads to the same episode under its new key.
+     */
+    private suspend fun followFeedRename() {
+        val missingGuid = currentGuid.value ?: return
+        val audioUrl = _state.value.currentEpisode?.episode?.audioUrl?.takeIf { it.isNotBlank() } ?: return
+        val movedGuid = repository.getSubscribedEpisodeGuidByAudioUrl(audioUrl) ?: return
+        // Something else was started while the lookup ran, or there is nothing to follow.
+        if (currentGuid.value != missingGuid || movedGuid == missingGuid) return
+        currentGuid.value = movedGuid
     }
 
     /**
@@ -223,7 +248,9 @@ class PlaybackController(
         if (!autoPlayNext) return
         val endedGuid = currentGuid.value ?: return
         val nextGuid = UpNextFollower.resolveNext(follower, endedGuid, upNextGuids) ?: return
-        scope.launch {
+        // Tracked like a tap, so a tap landing now cancels this instead of racing it.
+        startEpisodeJob?.cancel()
+        startEpisodeJob = scope.launch {
             val next = repository.getEpisodeWithPodcast(nextGuid) ?: return@launch
             // Something else was started (or playback stopped) in the meantime: leave it alone.
             if (currentGuid.value != endedGuid) return@launch
@@ -234,8 +261,9 @@ class PlaybackController(
 
     /**
      * The download of the offline episode being played was deleted (by the user, "Clear all
-     * downloads", unsubscribing or the played-download cleanup). Carry on from the same
-     * position over the network instead of reading a file that is gone.
+     * downloads" or the played-download cleanup). Carry on from the same position over the
+     * network instead of reading a file that is gone. Unsubscribing doesn't come here:
+     * the show's episodes go with it, so playback is stopped first.
      */
     private fun switchToStream(item: EpisodeWithPodcast) {
         _state.update { it.copy(isOfflinePlayback = false) }
@@ -248,6 +276,10 @@ class PlaybackController(
         }
         val position = controller.currentPosition.coerceAtLeast(0L)
         val wasPlaying = controller.playWhenReady
+        // The swap is not listening: without this the next save measures the "listened" span
+        // from wherever the previous session started and can queue a bogus gPodder action.
+        sessionStartMs = position
+        lastSavedPositionMs = position
         val streamItem = current.buildUpon().setUri(Uri.parse(item.episode.audioUrl)).build()
         controller.setMediaItem(streamItem, position)
         controller.prepare()
@@ -282,7 +314,11 @@ class PlaybackController(
         runCatching { controllerAsync().await() }.getOrNull()
 
     fun playEpisode(item: EpisodeWithPodcast) {
-        scope.launch { startEpisode(item, saveOutgoing = true) }
+        // Starting an episode waits on the controller and on two database reads, so two quick
+        // taps could finish out of order and leave the first-tapped episode playing. The
+        // latest request wins: cancel whichever one is still on its way.
+        startEpisodeJob?.cancel()
+        startEpisodeJob = scope.launch { startEpisode(item, saveOutgoing = true) }
     }
 
     /**
@@ -379,6 +415,15 @@ class PlaybackController(
         val controller = mediaController ?: return
         val maxDuration = controller.duration.takeIf { it > 0L } ?: Long.MAX_VALUE
         seekTo((controller.currentPosition + seconds * 1000L).coerceAtMost(maxDuration))
+    }
+
+    /**
+     * Waits for the last progress save started by this controller to reach the database. For a
+     * caller that is about to delete the episode's row (unsubscribing) and wants the position
+     * and the gPodder action saved first: saves are otherwise fire-and-forget.
+     */
+    suspend fun awaitPendingSave() {
+        persistJob?.join()
     }
 
     fun stopAndClear() {
@@ -483,25 +528,33 @@ class PlaybackController(
     private fun persistCurrent(
         queueGPodderAction: Boolean,
         force: Boolean = false,
-        overridePositionMs: Long? = null
+        overridePositionMs: Long? = null,
+        markPlayed: Boolean = false
     ) {
         val guid = currentGuid.value ?: return
         val pos = overridePositionMs ?: mediaController?.currentPosition?.coerceAtLeast(0L) ?: _position.value.positionMs
         val dur = mediaController?.duration?.takeIf { it > 0L } ?: _position.value.durationMs
         val listened = abs(pos - sessionStartMs) >= 1_000L
-        persist(guid, pos, dur, queueGPodderAction && (listened || force))
+        persist(guid, pos, dur, queueGPodderAction && (listened || force), markPlayed)
     }
 
-    private fun persist(guid: String, positionMs: Long, durationMs: Long, queueGPodderAction: Boolean) {
+    private fun persist(
+        guid: String,
+        positionMs: Long,
+        durationMs: Long,
+        queueGPodderAction: Boolean,
+        markPlayed: Boolean = false
+    ) {
         lastSavedPositionMs = positionMs
         val started = sessionStartMs
-        scope.launch {
+        persistJob = scope.launch {
             repository.recordPlaybackProgress(
                 guid = guid,
                 positionMs = positionMs,
                 durationMs = durationMs,
                 startedMs = started,
-                queueGPodderAction = queueGPodderAction
+                queueGPodderAction = queueGPodderAction,
+                markPlayed = markPlayed
             )
         }
     }

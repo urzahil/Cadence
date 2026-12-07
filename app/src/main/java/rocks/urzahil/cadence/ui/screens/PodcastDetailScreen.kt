@@ -25,6 +25,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
@@ -32,6 +33,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -86,6 +88,13 @@ fun PodcastDetailScreen(
         selectedGuids = if (guid in selectedGuids) selectedGuids - guid else selectedGuids + guid
     }
 
+    // Drop selections whose episode is gone (a refresh dropped it, the feed was re-keyed), so
+    // the count and the bulk actions never refer to episodes that are no longer listed.
+    LaunchedEffect(episodes) {
+        val shown = episodes.mapTo(HashSet()) { it.episode.guid }
+        if (!shown.containsAll(selectedGuids)) selectedGuids = selectedGuids intersect shown
+    }
+
     Scaffold(
         modifier = modifier,
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
@@ -113,6 +122,17 @@ fun PodcastDetailScreen(
             )
         }
     ) { innerPadding ->
+        if (podcast == null) {
+            // Still loading from the database, as on the episode screen; without this the
+            // screen was an empty page with an empty title.
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding),
+                contentAlignment = Alignment.Center
+            ) { LoadingIndicator() }
+            return@Scaffold
+        }
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -129,71 +149,69 @@ fun PodcastDetailScreen(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier.fillMaxSize()
             ) {
-                if (podcast != null) {
-                    item(key = "header") {
-                        Surface(
-                            shape = MaterialTheme.shapes.extraLarge,
-                            color = MaterialTheme.colorScheme.surfaceContainerLow,
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Column(modifier = Modifier.padding(18.dp)) {
-                                Row(
-                                    horizontalArrangement = Arrangement.spacedBy(16.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    PodcastArtwork(
-                                        url = podcast.artworkUrl,
-                                        contentDescription = null,
-                                        cornerRadius = 22.dp,
-                                        modifier = Modifier.size(92.dp)
+                item(key = "header") {
+                    Surface(
+                        shape = MaterialTheme.shapes.extraLarge,
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.padding(18.dp)) {
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(16.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                PodcastArtwork(
+                                    url = podcast.artworkUrl,
+                                    contentDescription = null,
+                                    cornerRadius = 22.dp,
+                                    modifier = Modifier.size(92.dp)
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = podcast.title,
+                                        style = MaterialTheme.typography.titleLarge,
+                                        maxLines = 3,
+                                        overflow = TextOverflow.Ellipsis
                                     )
-                                    Column(modifier = Modifier.weight(1f)) {
+                                    if (podcast.author.isNotBlank()) {
+                                        Spacer(Modifier.height(4.dp))
                                         Text(
-                                            text = podcast.title,
-                                            style = MaterialTheme.typography.titleLarge,
-                                            maxLines = 3,
-                                            overflow = TextOverflow.Ellipsis
+                                            text = podcast.author,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = MaterialTheme.colorScheme.primary
                                         )
-                                        if (podcast.author.isNotBlank()) {
-                                            Spacer(Modifier.height(4.dp))
-                                            Text(
-                                                text = podcast.author,
-                                                style = MaterialTheme.typography.bodyMedium,
-                                                color = MaterialTheme.colorScheme.primary
+                                    }
+                                    if (podcast.lastUpdatedEpochMs > 0L) {
+                                        Spacer(Modifier.height(2.dp))
+                                        Text(
+                                            text = "Refreshed ${FormatUtils.formatTimestamp(context, podcast.lastUpdatedEpochMs)}",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    if (podcast.isSubscribed) {
+                                        Spacer(Modifier.height(8.dp))
+                                        OutlinedButton(onClick = { confirmUnsubscribe = true }) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.DeleteOutline,
+                                                contentDescription = null,
+                                                modifier = Modifier.size(18.dp)
                                             )
-                                        }
-                                        if (podcast.lastUpdatedEpochMs > 0L) {
-                                            Spacer(Modifier.height(2.dp))
-                                            Text(
-                                                text = "Refreshed ${FormatUtils.formatTimestamp(context, podcast.lastUpdatedEpochMs)}",
-                                                style = MaterialTheme.typography.labelMedium,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                                            )
-                                        }
-                                        if (podcast.isSubscribed) {
-                                            Spacer(Modifier.height(8.dp))
-                                            OutlinedButton(onClick = { confirmUnsubscribe = true }) {
-                                                Icon(
-                                                    imageVector = Icons.Rounded.DeleteOutline,
-                                                    contentDescription = null,
-                                                    modifier = Modifier.size(18.dp)
-                                                )
-                                                Spacer(Modifier.size(6.dp))
-                                                Text("Unsubscribe")
-                                            }
+                                            Spacer(Modifier.size(6.dp))
+                                            Text("Unsubscribe")
                                         }
                                     }
                                 }
-                                if (podcast.description.isNotBlank()) {
-                                    Spacer(Modifier.height(14.dp))
-                                    Text(
-                                        text = podcast.description,
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = 5,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
+                            }
+                            if (podcast.description.isNotBlank()) {
+                                Spacer(Modifier.height(14.dp))
+                                Text(
+                                    text = podcast.description,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 5,
+                                    overflow = TextOverflow.Ellipsis
+                                )
                             }
                         }
                     }

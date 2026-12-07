@@ -262,7 +262,7 @@ class MainViewModel(
         if (_isRefreshing.value) return
         _isRefreshing.value = true
         refreshJob = viewModelScope.launch {
-            runCatching {
+            runCatchingCancellable {
                 repository.refreshAll()
             }.onSuccess { summary ->
                 if (!isStartup) {
@@ -288,7 +288,7 @@ class MainViewModel(
         if (feedUrl.isBlank()) return
         viewModelScope.launch {
             _isSubscribing.value = true
-            runCatching {
+            runCatchingCancellable {
                 repository.subscribeToFeed(feedUrl)
             }.onSuccess { podcast ->
                 post("Subscribed to ${podcast.title}")
@@ -302,16 +302,28 @@ class MainViewModel(
 
     fun unsubscribeFromFeed(feedUrl: String, onDone: () -> Unit = {}) {
         viewModelScope.launch {
-            repository.unsubscribeFromFeed(feedUrl)
-            post("Unsubscribed from show")
-            onDone()
+            // Unsubscribing deletes the show's episodes, so stop first: that saves the position
+            // while the row is still there, and leaves nothing playing that has no episode.
+            if (playbackState.value.currentEpisode?.episode?.podcastFeedUrl == feedUrl) {
+                playbackController.stopAndClear()
+                playbackController.awaitPendingSave()
+            }
+            // Unguarded, a failure here (deleting a download, writing the row) reached
+            // viewModelScope uncaught and took the app down.
+            runCatchingCancellable { repository.unsubscribeFromFeed(feedUrl) }
+                .onSuccess {
+                    post("Unsubscribed from show")
+                    // Only now: leaving the screen would hide the failure.
+                    onDone()
+                }
+                .onFailure { err -> post("Could not unsubscribe: ${err.message ?: "unknown error"}") }
         }
     }
 
     fun importOpml(uri: Uri) {
         viewModelScope.launch {
             _isImportingOpml.value = true
-            runCatching {
+            runCatchingCancellable {
                 repository.importOpml(uri)
             }.onSuccess { result ->
                 val failed = if (result.failed > 0) ", ${result.failed} failed" else ""
@@ -406,7 +418,7 @@ class MainViewModel(
     ) {
         viewModelScope.launch {
             _isConnectingGPodder.value = true
-            runCatching {
+            runCatchingCancellable {
                 repository.testAndSaveGPodderConfig(serverUrl, username, password, deviceId)
             }.onSuccess {
                 post("Connected to gPodder server! Syncing now...")

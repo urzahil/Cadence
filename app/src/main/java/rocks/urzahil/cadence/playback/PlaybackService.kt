@@ -127,11 +127,21 @@ class PlaybackService : MediaSessionService() {
         return mediaSession
     }
 
+    /**
+     * Swiping the app away keeps the service alive only while something is actually going to
+     * play. `playWhenReady` alone isn't enough: it stays true once an episode has played to its
+     * end, which used to leave the service running with nothing to play.
+     *
+     * [pauseAllPlayersAndStopSelf] rather than [stopSelf]: it also takes the service out of the
+     * foreground, which the service must do here, or the system restarts it.
+     */
     override fun onTaskRemoved(rootIntent: Intent?) {
         val player = mediaSession?.player
-        if (player == null || !player.playWhenReady || player.mediaItemCount == 0) {
-            stopSelf()
-        }
+        val keepPlaying = player != null &&
+            player.playWhenReady &&
+            player.mediaItemCount > 0 &&
+            player.playbackState != Player.STATE_ENDED
+        if (!keepPlaying) pauseAllPlayersAndStopSelf()
     }
 
     override fun onDestroy() {

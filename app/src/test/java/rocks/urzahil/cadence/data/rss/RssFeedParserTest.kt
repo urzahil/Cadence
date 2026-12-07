@@ -69,6 +69,16 @@ class RssFeedParserTest {
         assertEquals(rfc, RssFeedParser.parseDate("2026-12-04T13:00:00+01:00"))
     }
 
+    // Regression: these parsed to 0 (1970), which filtered the episode out of Up Next.
+    @Test
+    fun parsesDatesWithoutAnOffsetAsUtc() {
+        val midday = RssFeedParser.parseDate("Fri, 04 Dec 2026 12:00:00 +0000")
+        assertEquals(midday, RssFeedParser.parseDate("2026-12-04T12:00:00"))
+
+        val midnight = RssFeedParser.parseDate("Fri, 04 Dec 2026 00:00:00 +0000")
+        assertEquals(midnight, RssFeedParser.parseDate("2026-12-04"))
+    }
+
     @Test
     fun sameGuidInDifferentFeedsGivesDifferentKeys() {
         val parser = RssFeedParser()
@@ -265,4 +275,49 @@ class RssFeedParserTest {
 
         assertEquals(listOf("https://cdn.example.com/a.m4a?token=1"), parsed.episodes.map { it.audioUrl })
     }
+
+    // Regression: the last enclosure won, so a video version replaced the audio one.
+    @Test
+    fun audioEnclosureWinsOverAVideoOneInEitherOrder() {
+        val audioThenVideo = feedWithEnclosures(
+            """<enclosure url="https://cdn.example.com/ep.mp3" type="audio/mpeg" />
+                  <enclosure url="https://cdn.example.com/ep.mp4" type="video/mp4" />"""
+        )
+        val videoThenAudio = feedWithEnclosures(
+            """<enclosure url="https://cdn.example.com/ep.mp4" type="video/mp4" />
+                  <enclosure url="https://cdn.example.com/ep.mp3" type="audio/mpeg" />"""
+        )
+
+        listOf(audioThenVideo, videoThenAudio).forEach { feed ->
+            val parsed = RssFeedParser().parse("https://example.com/feed.xml", feed.byteInputStream())
+            assertEquals(
+                listOf("https://cdn.example.com/ep.mp3"),
+                parsed.episodes.map { it.audioUrl }
+            )
+        }
+    }
+
+    @Test
+    fun videoOnlyItemsStillPlay() {
+        val feed = feedWithEnclosures(
+            """<enclosure url="https://cdn.example.com/ep.mp4" type="video/mp4" />"""
+        )
+
+        val parsed = RssFeedParser().parse("https://example.com/feed.xml", feed.byteInputStream())
+
+        assertEquals(listOf("https://cdn.example.com/ep.mp4"), parsed.episodes.map { it.audioUrl })
+    }
+
+    private fun feedWithEnclosures(enclosures: String): String = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <rss version="2.0">
+          <channel>
+            <title>Show</title>
+            <item>
+              <guid>ep</guid>
+              $enclosures
+            </item>
+          </channel>
+        </rss>
+    """.trimIndent()
 }

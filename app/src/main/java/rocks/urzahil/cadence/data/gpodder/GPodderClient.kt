@@ -4,6 +4,7 @@ import rocks.urzahil.cadence.data.network.executeCancellable
 import rocks.urzahil.cadence.data.preferences.GPodderConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import okhttp3.Cookie
@@ -60,6 +61,25 @@ class GPodderClient(baseClient: OkHttpClient) {
 
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
 
+    /**
+     * Logs in only when there is no usable session cookie for the server yet. Every other
+     * request carries HTTP Basic credentials of its own (see [authenticatedBuilder]), so the
+     * login exists to pick up a session — repeating it on every sync achieved nothing and
+     * risked the rate limits on shared servers such as gpodder.net.
+     *
+     * [clearSession] drops the cookie, so an auth failure makes the next sync log in again.
+     */
+    suspend fun ensureLogin(config: GPodderConfig) {
+        if (hasSession(config)) return
+        login(config)
+    }
+
+    private fun hasSession(config: GPodderConfig): Boolean {
+        val host = normalizeBaseUrl(config.serverUrl).toHttpUrlOrNull()?.host ?: return false
+        val now = System.currentTimeMillis()
+        return cookieStore[host].orEmpty().any { it.expiresAt > now }
+    }
+
     suspend fun login(config: GPodderConfig) = withContext(Dispatchers.IO) {
         val request = Request.Builder()
             .url(apiUrl(config, "auth", config.username, "login.json"))
@@ -101,7 +121,7 @@ class GPodderClient(baseClient: OkHttpClient) {
         val request = authenticatedBuilder(url, config).get().build()
         client.newCall(request).executeCancellable { response ->
             response.requireSuccess("Subscription fetch failed")
-            json.decodeFromString<SubscriptionDeltaResponse>(response.body?.string().orEmpty())
+            response.parseJson<SubscriptionDeltaResponse>("Subscription fetch failed")
         }
     }
 
@@ -116,7 +136,7 @@ class GPodderClient(baseClient: OkHttpClient) {
             .build()
         client.newCall(request).executeCancellable { response ->
             response.requireSuccess("Subscription upload failed")
-            json.decodeFromString<SubscriptionUploadResponse>(response.body?.string().orEmpty())
+            response.parseJson<SubscriptionUploadResponse>("Subscription upload failed")
         }
     }
 
@@ -129,7 +149,7 @@ class GPodderClient(baseClient: OkHttpClient) {
         val request = authenticatedBuilder(url, config).get().build()
         client.newCall(request).executeCancellable { response ->
             response.requireSuccess("Episode action fetch failed")
-            json.decodeFromString<EpisodeActionsResponse>(response.body?.string().orEmpty())
+            response.parseJson<EpisodeActionsResponse>("Episode action fetch failed")
         }
     }
 
@@ -143,12 +163,30 @@ class GPodderClient(baseClient: OkHttpClient) {
             .build()
         client.newCall(request).executeCancellable { response ->
             response.requireSuccess("Episode action upload failed")
-            json.decodeFromString<EpisodeActionsUploadResponse>(response.body?.string().orEmpty())
+            response.parseJson<EpisodeActionsUploadResponse>("Episode action upload failed")
         }
     }
 
     fun clearSession() {
         cookieStore.clear()
+    }
+
+    /**
+     * Reads a JSON body, turning a non-JSON `200 OK` into something the user can act on.
+     * Captive portals and misconfigured reverse proxies answer with an HTML sign-in page, and
+     * the raw parser message ("Unexpected JSON token at offset 0...") went straight into a
+     * snackbar.
+     */
+    private inline fun <reified T> Response.parseJson(what: String): T {
+        val text = body?.string().orEmpty()
+        return try {
+            json.decodeFromString<T>(text)
+        } catch (err: SerializationException) {
+            throw GPodderException(
+                "$what: the server didn't answer with gPodder data. Check the server URL, " +
+                    "and whether a network sign-in page is in the way."
+            )
+        }
     }
 
     private fun Response.requireSuccess(what: String) {

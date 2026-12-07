@@ -111,8 +111,26 @@ interface EpisodeDao {
     @Query("SELECT * FROM episodes WHERE guid = :guid LIMIT 1")
     suspend fun getEpisodeWithPodcast(guid: String): EpisodeWithPodcast?
 
-    @Query("SELECT * FROM episodes WHERE audioUrl = :audioUrl LIMIT 1")
-    suspend fun getEpisodeByAudioUrl(audioUrl: String): EpisodeEntity?
+    /**
+     * gPodder identifies an episode by its audio URL alone, which is not unique in the
+     * database: a show that moved hosts leaves its old rows behind, and two shows can publish
+     * the same file. Callers try the feed the action names first, then fall back to
+     * [getSubscribedEpisodeByAudioUrl], so an action can never land on a dead row while the
+     * live one sits in a subscribed show.
+     */
+    @Query("SELECT * FROM episodes WHERE podcastFeedUrl = :feedUrl AND audioUrl = :audioUrl LIMIT 1")
+    suspend fun getEpisodeByAudioUrlInFeed(feedUrl: String, audioUrl: String): EpisodeEntity?
+
+    /** See [getEpisodeByAudioUrlInFeed]: the fallback, limited to shows still subscribed to. */
+    @Query(
+        """
+        SELECT episodes.* FROM episodes
+        INNER JOIN podcasts ON episodes.podcastFeedUrl = podcasts.feedUrl
+        WHERE episodes.audioUrl = :audioUrl AND podcasts.isSubscribed = 1
+        LIMIT 1
+        """
+    )
+    suspend fun getSubscribedEpisodeByAudioUrl(audioUrl: String): EpisodeEntity?
 
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insertIgnore(episodes: List<EpisodeEntity>): List<Long>
@@ -122,6 +140,10 @@ interface EpisodeDao {
 
     @Query("DELETE FROM episodes WHERE guid = :guid")
     suspend fun deleteEpisode(guid: String)
+
+    /** Drops a show's whole episode list; used when unsubscribing. */
+    @Query("DELETE FROM episodes WHERE podcastFeedUrl = :feedUrl")
+    suspend fun deleteEpisodesForFeed(feedUrl: String)
 
     @Query("SELECT * FROM episodes WHERE podcastFeedUrl = :feedUrl")
     suspend fun getEpisodesForFeed(feedUrl: String): List<EpisodeEntity>

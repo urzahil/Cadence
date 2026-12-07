@@ -25,7 +25,7 @@ class CadenceTypeConverters {
         PendingGPodderActionEntity::class,
         PendingSubscriptionChangeEntity::class
     ],
-    version = 4,
+    version = 5,
     exportSchema = true
 )
 @TypeConverters(CadenceTypeConverters::class)
@@ -67,7 +67,19 @@ abstract class CadenceDatabase : RoomDatabase() {
             }
         }
 
-        val ALL_MIGRATIONS: Array<Migration> = arrayOf(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
+        /**
+         * Adds the HTTP validators used for conditional feed fetches. Both start null, so the
+         * first refresh after the upgrade is unconditional and fills them in.
+         */
+        private val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE podcasts ADD COLUMN etag TEXT")
+                db.execSQL("ALTER TABLE podcasts ADD COLUMN lastModified TEXT")
+            }
+        }
+
+        val ALL_MIGRATIONS: Array<Migration> =
+            arrayOf(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
 
         fun create(context: Context, name: String = DATABASE_NAME): CadenceDatabase =
             Room.databaseBuilder(

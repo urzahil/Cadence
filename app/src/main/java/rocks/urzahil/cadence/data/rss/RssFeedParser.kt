@@ -9,7 +9,10 @@ import org.xmlpull.v1.XmlPullParser
 import java.io.InputStream
 import java.text.SimpleDateFormat
 import java.time.Instant
+import java.time.LocalDate
+import java.time.LocalDateTime
 import java.time.OffsetDateTime
+import java.time.ZoneOffset
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 import java.util.Locale
@@ -36,6 +39,8 @@ class RssFeedParser {
         var itunesTitle = ""
         var description = ""
         var audioUrl = ""
+        /** Whether [audioUrl] came from a non-video enclosure; see [preferAudioEnclosure]. */
+        var audioUrlIsAudio = false
         var artwork = ""
         var pubDate = 0L
         var durationMs = 0L
@@ -147,13 +152,18 @@ class RssFeedParser {
                 direct && ns == Ns.ITUNES && name == "summary" && item.description.isBlank() ->
                     item.description = stripHtml(readText(parser))
                 direct && ns == Ns.NONE && name == "enclosure" -> {
+                    val type = parser.attr("type")
                     val url = parser.attr("url")
-                    if (url.isNotBlank() && isPlayableType(parser.attr("type"), url)) item.audioUrl = url
+                    if (url.isNotBlank() && isPlayableType(type, url)) {
+                        item.preferAudioEnclosure(url, type)
+                    }
                 }
                 ns == Ns.MEDIA && name == "content" && item.audioUrl.isBlank() -> {
                     val url = parser.attr("url")
                     val type = parser.attr("type")
-                    if (url.isNotBlank() && type.isNotBlank() && isPlayableType(type, url)) item.audioUrl = url
+                    if (url.isNotBlank() && type.isNotBlank() && isPlayableType(type, url)) {
+                        item.preferAudioEnclosure(url, type)
+                    }
                 }
                 direct && ns == Ns.ITUNES && name == "image" -> {
                     parser.attr("href").takeIf { it.isNotBlank() }?.let { item.artwork = it }
@@ -217,8 +227,11 @@ class RssFeedParser {
                 ns == Ns.ATOM && name == "published" -> item.pubDate = parseDate(readText(parser).trim())
                 ns == Ns.ATOM && name == "updated" -> updated = parseDate(readText(parser).trim())
                 ns == Ns.ATOM && name == "link" && parser.attr("rel") == "enclosure" -> {
+                    val type = parser.attr("type")
                     val href = parser.attr("href")
-                    if (href.isNotBlank() && isPlayableType(parser.attr("type"), href)) item.audioUrl = href
+                    if (href.isNotBlank() && isPlayableType(type, href)) {
+                        item.preferAudioEnclosure(href, type)
+                    }
                 }
                 ns == Ns.ITUNES && name == "image" ->
                     parser.attr("href").takeIf { it.isNotBlank() }?.let { item.artwork = it }
@@ -286,6 +299,27 @@ class RssFeedParser {
         }
     }
 
+    /**
+     * Takes [url] as the episode's audio unless something better is already set. An item may
+     * carry several enclosures (an audio file and a video version, say) and the last one used
+     * to win, which left video playing where audio was available. An enclosure whose declared
+     * type is not a video one beats a video enclosure whatever order the two come in; between
+     * two of the same kind, the first still wins.
+     *
+     * (Written without the usual `type/subtype` wildcards on purpose: a slash-star inside a
+     * comment opens a nested block comment in Kotlin, and swallows the rest of the file.)
+     */
+    private fun ItemData.preferAudioEnclosure(url: String, type: String) {
+        val isAudio = !isVideoType(type)
+        if (audioUrl.isNotBlank() && !(isAudio && !audioUrlIsAudio)) return
+        audioUrl = url
+        audioUrlIsAudio = isAudio
+    }
+
+    /** Only the declared type: a blank or generic one counts as audio, as [isPlayableType] does. */
+    private fun isVideoType(type: String): Boolean =
+        type.lowercase(Locale.US).substringBefore(';').trim().startsWith("video")
+
     private fun isPlayableType(type: String, url: String): Boolean {
         val t = type.lowercase(Locale.US).substringBefore(';').trim()
         if (t.isBlank() || t.startsWith("audio") || t.startsWith("video")) return true
@@ -322,6 +356,10 @@ class RssFeedParser {
             }
             runCatching { return OffsetDateTime.parse(raw).toInstant().toEpochMilli() }
             runCatching { return Instant.parse(raw).toEpochMilli() }
+            // Feeds that give no offset at all: read as UTC, which beats falling through to
+            // 1970 and having the episode filtered out of Up Next as ancient.
+            runCatching { return LocalDateTime.parse(raw).toInstant(ZoneOffset.UTC).toEpochMilli() }
+            runCatching { return LocalDate.parse(raw).atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli() }
             for (pattern in rfc2822Formats) {
                 runCatching {
                     val parsed = SimpleDateFormat(pattern, Locale.US).parse(raw)

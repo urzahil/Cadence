@@ -72,6 +72,7 @@ import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.material3.rememberSwipeToDismissBoxState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -257,8 +258,8 @@ fun ConfirmDialog(
 
 /**
  * Tapping the card calls [onClick] (open details, or toggle selection in selection mode);
- * the round button plays/pauses. [livePosition] is read only when this is the current
- * episode, so position ticks recompose just this card.
+ * the round button plays/pauses. [livePosition] is passed straight to [EpisodeCardProgress]
+ * and never read here, so position ticks recompose that row rather than the whole card.
  */
 @Composable
 fun EpisodeCard(
@@ -409,23 +410,12 @@ fun EpisodeCard(
                 }
             }
 
-            val position = if (isCurrentEpisode && livePosition != null) {
-                val live = livePosition.value
-                PlaybackPosition(
-                    positionMs = live.positionMs,
-                    durationMs = live.durationMs.takeIf { it > 0L } ?: episode.durationMs
-                )
-            } else {
-                PlaybackPosition(episode.positionMs, episode.durationMs)
-            }
-            if (position.positionMs > 0 && position.durationMs > 0 && !episode.isPlayed) {
-                Spacer(Modifier.height(6.dp))
-                EpisodeProgress(
-                    position = position,
-                    animate = isCurrentEpisode && isPlaying,
-                    showRemainingTime = showRemainingTime
-                )
-            }
+            EpisodeCardProgress(
+                episode = episode,
+                livePosition = livePosition.takeIf { isCurrentEpisode },
+                isPlaying = isCurrentEpisode && isPlaying,
+                showRemainingTime = showRemainingTime
+            )
 
             Spacer(Modifier.height(6.dp))
             Row(
@@ -451,6 +441,40 @@ fun EpisodeCard(
                 }
             }
         }
+    }
+}
+
+/**
+ * The card's progress row, shown only once there is progress to show.
+ *
+ * [livePosition] is read here and nowhere else. A `Column` content lambda is inline, so it is
+ * not a recomposition scope of its own: reading the position in the card's own body restarted
+ * the whole card — artwork, text, chips and all — on every tick of the position, twice a
+ * second, for the episode being played. Reading it inside this function restarts only this row.
+ */
+@Composable
+private fun EpisodeCardProgress(
+    episode: EpisodeEntity,
+    livePosition: State<PlaybackPosition>?,
+    isPlaying: Boolean,
+    showRemainingTime: Boolean
+) {
+    val position = if (livePosition != null) {
+        val live = livePosition.value
+        PlaybackPosition(
+            positionMs = live.positionMs,
+            durationMs = live.durationMs.takeIf { it > 0L } ?: episode.durationMs
+        )
+    } else {
+        PlaybackPosition(episode.positionMs, episode.durationMs)
+    }
+    if (position.positionMs > 0 && position.durationMs > 0 && !episode.isPlayed) {
+        Spacer(Modifier.height(6.dp))
+        EpisodeProgress(
+            position = position,
+            animate = isPlaying,
+            showRemainingTime = showRemainingTime
+        )
     }
 }
 
@@ -689,8 +713,6 @@ fun NowPlayingSheet(
         initialValue = SheetValue.Hidden,
         enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded)
     )
-    // Non-null while the user drags the slider; the live position is ignored meanwhile.
-    var scrubValue by remember { mutableStateOf<Float?>(null) }
 
     val bigButtonCorner by animateDpAsState(
         targetValue = if (playbackState.isPlaying) 24.dp else 40.dp,
@@ -741,72 +763,15 @@ fun NowPlayingSheet(
 
                 Spacer(Modifier.height(18.dp))
 
-                val live = position.value
-                val durationMs = live.durationMs
-                val canSeek = durationMs > 0L
-                val sliderValue = scrubValue ?: live.progress
-                // State-based overload: the only one that takes a custom track.
-                val sliderState = remember { SliderState() }
-                sliderState.value = sliderValue
-                Slider(
-                    state = sliderState,
-                    onValueChange = { scrubValue = it },
-                    onValueChangeFinished = {
-                        scrubValue?.let { onSeekTo((it * durationMs).toLong()) }
-                        scrubValue = null
-                    },
-                    // Unknown duration (some streams): seeking would jump to 0:00, so disable it.
-                    enabled = canSeek,
-                    // Default track draws a stop-indicator dot at the end; drop it.
-                    track = { state ->
-                        SliderDefaults.Track(
-                            sliderState = state,
-                            enabled = canSeek,
-                            drawStopIndicator = null
-                        )
-                    },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .semantics { contentDescription = "Playback position" }
+                NowPlayingScrubber(
+                    position = position,
+                    episodeGuid = current.episode.guid,
+                    isOfflinePlayback = playbackState.isOfflinePlayback,
+                    showRemainingTime = showRemainingTime,
+                    onSeekTo = onSeekTo
                 )
 
-                val displayedPositionMs = scrubValue?.let { (it * durationMs).toLong() } ?: live.positionMs
                 val isDownloaded = current.episode.downloadState == DownloadState.DOWNLOADED
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text(
-                        text = FormatUtils.formatDuration(displayedPositionMs),
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.semantics {
-                            contentDescription = "${FormatUtils.formatDuration(displayedPositionMs)} played"
-                        }
-                    )
-                    if (!playbackState.isOfflinePlayback) {
-                        Text(
-                            text = "Streaming",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                    }
-                    val trailingMs = if (showRemainingTime) {
-                        (durationMs - displayedPositionMs).coerceAtLeast(0L)
-                    } else {
-                        durationMs
-                    }
-                    val trailingText = if (canSeek) FormatUtils.formatDuration(trailingMs) else "--:--"
-                    Text(
-                        text = trailingText,
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.semantics {
-                            contentDescription = if (showRemainingTime) "$trailingText left" else "$trailingText long"
-                        }
-                    )
-                }
 
                 Spacer(Modifier.height(20.dp))
 
@@ -897,6 +862,94 @@ fun NowPlayingSheet(
                 )
             }
         }
+    }
+}
+
+/**
+ * The scrubber and its two timings.
+ *
+ * Its own composable because it is the only part of the sheet that reads the position, which
+ * ticks twice a second: the artwork, titles, transport controls, chips and show notes around
+ * it would otherwise be re-evaluated on every tick for nothing.
+ */
+@Composable
+private fun NowPlayingScrubber(
+    position: State<PlaybackPosition>,
+    episodeGuid: String,
+    isOfflinePlayback: Boolean,
+    showRemainingTime: Boolean,
+    onSeekTo: (Long) -> Unit
+) {
+    // Non-null while the user drags the slider; the live position is ignored meanwhile.
+    // Keyed on the episode, so auto-play moving on mid-drag can't seek the next one to
+    // wherever the finger happened to be.
+    var scrubValue by remember(episodeGuid) { mutableStateOf<Float?>(null) }
+
+    val live = position.value
+    val durationMs = live.durationMs
+    val canSeek = durationMs > 0L
+    val sliderValue = scrubValue ?: live.progress
+    // State-based overload: the only one that takes a custom track.
+    val sliderState = remember(episodeGuid) { SliderState() }
+    // In a SideEffect, not during composition: the Slider reads this snapshot state itself.
+    SideEffect { sliderState.value = sliderValue }
+    Slider(
+        state = sliderState,
+        onValueChange = { scrubValue = it },
+        onValueChangeFinished = {
+            scrubValue?.let { onSeekTo((it * durationMs).toLong()) }
+            scrubValue = null
+        },
+        // Unknown duration (some streams): seeking would jump to 0:00, so disable it.
+        enabled = canSeek,
+        // Default track draws a stop-indicator dot at the end; drop it.
+        track = { state ->
+            SliderDefaults.Track(
+                sliderState = state,
+                enabled = canSeek,
+                drawStopIndicator = null
+            )
+        },
+        modifier = Modifier
+            .fillMaxWidth()
+            .semantics { contentDescription = "Playback position" }
+    )
+
+    val displayedPositionMs = scrubValue?.let { (it * durationMs).toLong() } ?: live.positionMs
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Text(
+            text = FormatUtils.formatDuration(displayedPositionMs),
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.semantics {
+                contentDescription = "${FormatUtils.formatDuration(displayedPositionMs)} played"
+            }
+        )
+        if (!isOfflinePlayback) {
+            Text(
+                text = "Streaming",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.primary
+            )
+        }
+        val trailingMs = if (showRemainingTime) {
+            (durationMs - displayedPositionMs).coerceAtLeast(0L)
+        } else {
+            durationMs
+        }
+        val trailingText = if (canSeek) FormatUtils.formatDuration(trailingMs) else "--:--"
+        Text(
+            text = trailingText,
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.semantics {
+                contentDescription = if (showRemainingTime) "$trailingText left" else "$trailingText long"
+            }
+        )
     }
 }
 

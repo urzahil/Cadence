@@ -19,7 +19,9 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.job
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -54,6 +56,9 @@ class EpisodeDownloadManager(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val activeDownloads = ConcurrentHashMap<String, Job>()
     private val downloadPermits = Semaphore(maxConcurrentDownloads)
+
+    /** Serialises [reconcile] against a download's final move; see both. */
+    private val reconcileMutex = Mutex()
 
     private val _storageFailures = MutableSharedFlow<EpisodeEntity>(extraBufferCapacity = 16)
 
@@ -143,22 +148,27 @@ class EpisodeDownloadManager(
                 }
             }
             currentCoroutineContext().ensureActive()
-            if (targetFile.exists()) targetFile.delete()
-            movedToTarget = true
-            if (!tempFile.renameTo(targetFile)) {
-                tempFile.copyTo(targetFile, overwrite = true)
-                tempFile.delete()
+            // Taken for the move and the row that points at it, so [reconcile] can never run
+            // between the two and delete the finished file as an orphan. Held only for these
+            // local steps, never for the transfer above.
+            reconcileMutex.withLock {
+                if (targetFile.exists()) targetFile.delete()
+                movedToTarget = true
+                if (!tempFile.renameTo(targetFile)) {
+                    tempFile.copyTo(targetFile, overwrite = true)
+                    tempFile.delete()
+                }
+                // Feeds without <itunes:duration> leave the length unknown until the episode is
+                // played; the file now on disk tells it right away (a local read, a few ms).
+                if (episode.durationMs <= 0L) {
+                    val measuredMs = runCatching { readDurationMs(targetFile) }.getOrDefault(0L)
+                    if (measuredMs > 0L) episodeDao.setDurationIfUnknown(episode.guid, measuredMs)
+                }
+                currentCoroutineContext().ensureActive()
+                episodeDao.updateDownloadState(
+                    episode.guid, DownloadState.DOWNLOADED, 1f, targetFile.absolutePath, targetFile.length()
+                )
             }
-            // Feeds without <itunes:duration> leave the length unknown until the episode is
-            // played; the file now on disk tells it right away (a local read, a few ms).
-            if (episode.durationMs <= 0L) {
-                val measuredMs = runCatching { readDurationMs(targetFile) }.getOrDefault(0L)
-                if (measuredMs > 0L) episodeDao.setDurationIfUnknown(episode.guid, measuredMs)
-            }
-            currentCoroutineContext().ensureActive()
-            episodeDao.updateDownloadState(
-                episode.guid, DownloadState.DOWNLOADED, 1f, targetFile.absolutePath, targetFile.length()
-            )
         } catch (err: Throwable) {
             val cancelled = !currentCoroutineContext().job.isActive
             if (!cancelled && err is InsufficientStorageException) _storageFailures.tryEmit(episode)
@@ -206,7 +216,7 @@ class EpisodeDownloadManager(
      * Run once at startup: resets downloads interrupted by process death, drops DOWNLOADED
      * rows whose file is gone (e.g. after a backup restore) and deletes orphaned files.
      */
-    suspend fun reconcile() {
+    suspend fun reconcile() = reconcileMutex.withLock {
         if (activeDownloads.isEmpty()) episodeDao.resetInterruptedDownloads()
         val referenced = mutableSetOf<String>()
         episodeDao.getDownloadedEpisodes().forEach { episode ->
@@ -217,12 +227,23 @@ class EpisodeDownloadManager(
                 referenced += File(path).absolutePath
             }
         }
-        if (activeDownloads.isNotEmpty()) return
+        // A download started while this ran holds no row yet, so its file would look orphaned.
+        // The lock keeps one from completing mid-scan; this covers one still in flight.
+        if (activeDownloads.isNotEmpty()) return@withLock
         allDirs().forEach { dir ->
             dir.listFiles()?.forEach { file ->
                 if (file.absolutePath !in referenced) runCatching { file.delete() }
             }
         }
+    }
+
+    /**
+     * Cancels every running download and waits for them to unwind; each resets its own state to
+     * [DownloadState.NONE]. Used when the job that started them is stopped — downloads run on
+     * this class's own scope, so they outlive their caller unless cancelled here.
+     */
+    suspend fun cancelActiveDownloads() {
+        activeDownloads.values.toList().forEach { it.cancelAndJoinSafely() }
     }
 
     /** Throws when writing [additionalBytes] more would leave less than [reservedBytes] free. */
