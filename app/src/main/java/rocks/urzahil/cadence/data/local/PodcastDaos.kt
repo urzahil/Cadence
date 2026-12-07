@@ -37,29 +37,54 @@ interface PodcastDao {
     suspend fun deletePodcast(feedUrl: String)
 }
 
+/**
+ * Unplayed episodes of subscribed shows. Back-catalogue episodes published more than
+ * `:backfillMs` before the subscription date are left out unless they were started or
+ * downloaded, so subscribing to a long-running show doesn't flood Up Next.
+ *
+ * Episodes the user placed by dragging come first, in their chosen order; the rest follow,
+ * oldest first. Ties (an episode marked unplayed again keeps its old rank) fall back to age.
+ */
+private const val UP_NEXT_QUERY = """
+    SELECT episodes.* FROM episodes
+    INNER JOIN podcasts ON episodes.podcastFeedUrl = podcasts.feedUrl
+    WHERE podcasts.isSubscribed = 1
+      AND episodes.isPlayed = 0
+      AND (
+        episodes.publishedAtEpochMs >= podcasts.subscribedAtEpochMs - :backfillMs
+        OR episodes.positionMs > 0
+        OR episodes.downloadState = 'DOWNLOADED'
+      )
+    ORDER BY episodes.upNextRank IS NULL, episodes.upNextRank ASC, episodes.publishedAtEpochMs ASC
+"""
+
 @Dao
 interface EpisodeDao {
-    /**
-     * Unplayed episodes of subscribed shows, oldest first. Back-catalogue episodes published
-     * more than [backfillMs] before the subscription date are left out unless they were
-     * started or downloaded, so subscribing to a long-running show doesn't flood Up Next.
-     */
+    /** See [UP_NEXT_QUERY]. */
     @Transaction
-    @Query(
-        """
-        SELECT episodes.* FROM episodes
-        INNER JOIN podcasts ON episodes.podcastFeedUrl = podcasts.feedUrl
-        WHERE podcasts.isSubscribed = 1
-          AND episodes.isPlayed = 0
-          AND (
-            episodes.publishedAtEpochMs >= podcasts.subscribedAtEpochMs - :backfillMs
-            OR episodes.positionMs > 0
-            OR episodes.downloadState = 'DOWNLOADED'
-          )
-        ORDER BY episodes.publishedAtEpochMs ASC
-        """
-    )
+    @Query(UP_NEXT_QUERY)
     fun observeUpNext(backfillMs: Long): Flow<List<EpisodeWithPodcast>>
+
+    @Transaction
+    @Query(UP_NEXT_QUERY)
+    suspend fun getUpNext(backfillMs: Long): List<EpisodeWithPodcast>
+
+    @Query("UPDATE episodes SET upNextRank = :rank WHERE guid = :guid")
+    suspend fun setUpNextRank(guid: String, rank: Long)
+
+    /** Stores [guids] as the Up Next order, first to last, in one transaction. */
+    @Transaction
+    suspend fun setUpNextOrder(guids: List<String>) {
+        guids.forEachIndexed { index, guid -> setUpNextRank(guid, index.toLong()) }
+    }
+
+    /** Forgets the user's order, so Up Next goes back to oldest first. */
+    @Query("UPDATE episodes SET upNextRank = NULL WHERE upNextRank IS NOT NULL")
+    suspend fun clearUpNextOrder()
+
+    /** Whether any unplayed episode has a place the user chose. */
+    @Query("SELECT EXISTS(SELECT 1 FROM episodes WHERE upNextRank IS NOT NULL AND isPlayed = 0)")
+    fun observeHasUpNextOrder(): Flow<Boolean>
 
     @Transaction
     @Query(

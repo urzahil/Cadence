@@ -8,6 +8,7 @@ import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -97,6 +98,21 @@ class MigrationTest {
             assertNotNull(two)
             assertEquals(true, two!!.isPlayed)
             assertEquals(2, database.episodeDao().observeEpisodesForPodcast(feed).first().size)
+        } finally {
+            database.close()
+        }
+    }
+
+    @Test
+    fun migratedEpisodesStartWithoutAnUpNextOrder() = runBlocking {
+        createVersion2Database()
+
+        val database = CadenceDatabase.create(context, dbName)
+        try {
+            val feed = "https://example.com/feed.xml"
+            val one = database.episodeDao().getEpisode(episodeKey(feed, "ep-1"))
+            assertNull(one!!.upNextRank)
+            assertEquals(false, database.episodeDao().observeHasUpNextOrder().first())
         } finally {
             database.close()
         }

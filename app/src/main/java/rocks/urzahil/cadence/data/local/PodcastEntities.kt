@@ -65,7 +65,12 @@ data class EpisodeEntity(
     val downloadState: DownloadState = DownloadState.NONE,
     val downloadProgress: Float = 0f,
     val localFilePath: String? = null,
-    val fileSizeBytes: Long = 0L
+    val fileSizeBytes: Long = 0L,
+    /**
+     * Place in Up Next the user chose by dragging, lowest first. Null until the user reorders:
+     * such episodes follow the ordered ones, oldest first.
+     */
+    val upNextRank: Long? = null
 )
 
 /** Builds the feed-scoped episode key stored in [EpisodeEntity.guid]. */

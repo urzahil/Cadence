@@ -78,6 +78,18 @@ class PodcastRepository(
     fun observeSubscribedPodcasts(): Flow<List<PodcastEntity>> = podcastDao.observeSubscribedPodcasts()
     fun observePodcast(feedUrl: String): Flow<PodcastEntity?> = podcastDao.observePodcast(feedUrl)
     fun observeUpNext(): Flow<List<EpisodeWithPodcast>> = episodeDao.observeUpNext(UP_NEXT_BACKFILL_MS)
+    suspend fun getUpNext(): List<EpisodeWithPodcast> = episodeDao.getUpNext(UP_NEXT_BACKFILL_MS)
+    fun observeHasUpNextOrder(): Flow<Boolean> = episodeDao.observeHasUpNextOrder()
+
+    /** Saves [guids] as the Up Next order, first to last. */
+    suspend fun setUpNextOrder(guids: List<String>) = withContext(ioDispatcher) {
+        episodeDao.setUpNextOrder(guids)
+    }
+
+    /** Drops the user's Up Next order: back to oldest first. */
+    suspend fun clearUpNextOrder() = withContext(ioDispatcher) {
+        episodeDao.clearUpNextOrder()
+    }
     fun observeEpisodesForPodcast(feedUrl: String): Flow<List<EpisodeWithPodcast>> = episodeDao.observeEpisodesForPodcast(feedUrl)
     fun observeEpisode(guid: String): Flow<EpisodeWithPodcast?> = episodeDao.observeEpisode(guid)
     fun observeDownloadedBytes(): Flow<Long> = episodeDao.observeDownloadedBytes()
