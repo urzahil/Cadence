@@ -86,6 +86,7 @@ fun SettingsScreen(
     isImportingOpml: Boolean,
     onSetSkipBackward: (Int) -> Unit,
     onSetSkipForward: (Int) -> Unit,
+    onSetAutoPlayNext: (Boolean) -> Unit,
     onSetAutoDownloadNewEpisodes: (Boolean) -> Unit,
     onSetAutoDownloadUnmeteredOnly: (Boolean) -> Unit,
     onSetAutoDeletePlayedDownloads: (Boolean) -> Unit,
@@ -170,7 +171,7 @@ fun SettingsScreen(
                                 style = MaterialTheme.typography.titleLarge
                             )
                             Text(
-                                text = "Configure skip backward and forward intervals",
+                                text = "Skip intervals and what happens when an episode ends",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -189,6 +190,13 @@ fun SettingsScreen(
                         seconds = playbackPreferences.skipForwardSec,
                         onDecrement = { onSetSkipForward((playbackPreferences.skipForwardSec - 5).coerceAtLeast(SyncPreferences.MIN_SKIP_SEC)) },
                         onIncrement = { onSetSkipForward((playbackPreferences.skipForwardSec + 5).coerceAtMost(SyncPreferences.MAX_SKIP_SEC)) }
+                    )
+
+                    SettingsSwitchRow(
+                        title = "Play next automatically",
+                        subtitle = "When an episode ends, start the one after it in Up Next",
+                        checked = playbackPreferences.autoPlayNext,
+                        onCheckedChange = onSetAutoPlayNext
                     )
                 }
             }

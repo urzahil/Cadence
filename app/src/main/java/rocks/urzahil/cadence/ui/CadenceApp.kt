@@ -92,6 +92,7 @@ fun CadenceApp(viewModel: MainViewModel) {
     val context = LocalContext.current
 
     val episodes by viewModel.upNextEpisodes.collectAsStateWithLifecycle()
+    val hasCustomUpNextOrder by viewModel.hasCustomUpNextOrder.collectAsStateWithLifecycle()
     val selectedFilter by viewModel.selectedFilter.collectAsStateWithLifecycle()
     val podcasts by viewModel.podcasts.collectAsStateWithLifecycle()
     val podcastListLayout by viewModel.podcastListLayout.collectAsStateWithLifecycle()
@@ -237,8 +238,11 @@ fun CadenceApp(viewModel: MainViewModel) {
                     lastRefreshEpochMs = lastRefreshEpochMs,
                     playbackState = playbackState,
                     playbackPosition = playbackPosition,
+                    hasCustomOrder = hasCustomUpNextOrder,
                     onSelectFilter = viewModel::setFilter,
                     onRefresh = { viewModel.refreshAll(isStartup = false) },
+                    onReorder = viewModel::reorderUpNext,
+                    onResetOrder = viewModel::resetUpNextOrder,
                     onOpenEpisode = { navController.navigate(episodeRoute(it)) },
                     onPlayEpisode = playEpisode,
                     onDownloadEpisode = viewModel::downloadEpisode,
@@ -275,6 +279,7 @@ fun CadenceApp(viewModel: MainViewModel) {
                     isImportingOpml = isImportingOpml,
                     onSetSkipBackward = viewModel::setSkipBackwardSec,
                     onSetSkipForward = viewModel::setSkipForwardSec,
+                    onSetAutoPlayNext = viewModel::setAutoPlayNext,
                     onSetAutoDownloadNewEpisodes = viewModel::setAutoDownloadNewEpisodes,
                     onSetAutoDownloadUnmeteredOnly = viewModel::setAutoDownloadUnmeteredOnly,
                     onSetAutoDeletePlayedDownloads = viewModel::setAutoDeletePlayedDownloads,

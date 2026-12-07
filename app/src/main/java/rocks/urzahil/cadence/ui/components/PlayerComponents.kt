@@ -276,7 +276,9 @@ fun EpisodeCard(
     isSelected: Boolean = false,
     inSelectionMode: Boolean = false,
     onLongClick: (() -> Unit)? = null,
-    onOpenPodcastClick: (() -> Unit)? = null
+    onOpenPodcastClick: (() -> Unit)? = null,
+    /** Shown at the end of the bottom row, e.g. a handle to drag the card to another place. */
+    trailingAction: (@Composable () -> Unit)? = null
 ) {
     val episode = item.episode
     val artworkUrl = episode.artworkUrl.ifBlank { item.podcast.artworkUrl }
@@ -436,11 +438,14 @@ fun EpisodeCard(
                     onDelete = onDeleteDownloadClick,
                     enabled = !inSelectionMode
                 )
-                PlayedToggle(
-                    isPlayed = episode.isPlayed,
-                    onToggle = onTogglePlayedClick,
-                    enabled = !inSelectionMode
-                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    PlayedToggle(
+                        isPlayed = episode.isPlayed,
+                        onToggle = onTogglePlayedClick,
+                        enabled = !inSelectionMode
+                    )
+                    trailingAction?.invoke()
+                }
             }
         }
     }

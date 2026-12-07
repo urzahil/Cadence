@@ -25,7 +25,7 @@ class CadenceTypeConverters {
         PendingGPodderActionEntity::class,
         PendingSubscriptionChangeEntity::class
     ],
-    version = 3,
+    version = 4,
     exportSchema = true
 )
 @TypeConverters(CadenceTypeConverters::class)
@@ -60,7 +60,14 @@ abstract class CadenceDatabase : RoomDatabase() {
             }
         }
 
-        val ALL_MIGRATIONS: Array<Migration> = arrayOf(MIGRATION_1_2, MIGRATION_2_3)
+        /** Adds the user's own Up Next order; every existing episode starts unordered. */
+        private val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE episodes ADD COLUMN upNextRank INTEGER")
+            }
+        }
+
+        val ALL_MIGRATIONS: Array<Migration> = arrayOf(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
 
         fun create(context: Context, name: String = DATABASE_NAME): CadenceDatabase =
             Room.databaseBuilder(

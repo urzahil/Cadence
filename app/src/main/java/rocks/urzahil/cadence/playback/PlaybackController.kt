@@ -11,6 +11,7 @@ import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import rocks.urzahil.cadence.data.local.DownloadState
 import rocks.urzahil.cadence.data.local.EpisodeWithPodcast
+import rocks.urzahil.cadence.data.preferences.PlaybackPreferences
 import rocks.urzahil.cadence.data.preferences.SyncPreferences
 import rocks.urzahil.cadence.data.repository.PodcastRepository
 import kotlinx.coroutines.CoroutineScope
@@ -28,7 +29,11 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.guava.await
@@ -85,6 +90,15 @@ class PlaybackController(
     /** Position where the current listening session started (gPodder `started`). */
     private var sessionStartMs = 0L
 
+    /** The "play next episode automatically" setting, kept current. */
+    private var autoPlayNext = PlaybackPreferences().autoPlayNext
+
+    /** Up Next as last seen while an episode plays (guids, first to last), for auto-play. */
+    private var upNextGuids: List<String> = emptyList()
+
+    /** What follows the current episode in Up Next; see [UpNextFollower]. */
+    private var follower: UpNextFollower? = null
+
     private val playerListener = object : Player.Listener {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
             _state.update { it.copy(isPlaying = isPlaying) }
@@ -103,6 +117,7 @@ class PlaybackController(
             _position.update { it.copy(durationMs = duration) }
             if (playbackState == Player.STATE_ENDED) {
                 persistCurrent(queueGPodderAction = true, force = true)
+                playNextAfterEnded()
             }
         }
 
@@ -141,6 +156,7 @@ class PlaybackController(
 
     init {
         observeCurrentEpisode()
+        observeUpNextForAutoPlay()
         scope.launch {
             val savedSpeed = repository.syncPreferences.getPlaybackPreferences().playbackSpeed
             if (_state.value.currentEpisode == null) {
@@ -162,6 +178,57 @@ class PlaybackController(
                         }
                     }
                 }
+        }
+    }
+
+    /**
+     * Keeps [follower] up to date while an episode is loaded and auto-play is on. Up Next is
+     * only watched then, so an idle player doesn't re-run the query on every database change.
+     */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private fun observeUpNextForAutoPlay() {
+        scope.launch {
+            repository.syncPreferences.playbackPreferences
+                .map { it.autoPlayNext }
+                .distinctUntilChanged()
+                .collect { autoPlayNext = it }
+        }
+        scope.launch {
+            combine(currentGuid, repository.syncPreferences.playbackPreferences.map { it.autoPlayNext }) { guid, enabled ->
+                guid.takeIf { enabled }
+            }
+                .distinctUntilChanged()
+                .flatMapLatest { guid ->
+                    if (guid == null) {
+                        emptyFlow()
+                    } else {
+                        repository.observeUpNext().map { list -> guid to list.map { it.episode.guid } }
+                    }
+                }
+                .collect { (guid, guids) ->
+                    // A late emission for an episode that is no longer current must not win.
+                    if (guid != currentGuid.value) return@collect
+                    upNextGuids = guids
+                    follower = UpNextFollower.update(follower, guid, guids)
+                }
+        }
+    }
+
+    /**
+     * Called when the current episode played to its end: with auto-play on, starts the episode
+     * after it in Up Next. The service stays in the foreground for a while after playback ends,
+     * so starting the next item from here works with the screen off too.
+     */
+    private fun playNextAfterEnded() {
+        if (!autoPlayNext) return
+        val endedGuid = currentGuid.value ?: return
+        val nextGuid = UpNextFollower.resolveNext(follower, endedGuid, upNextGuids) ?: return
+        scope.launch {
+            val next = repository.getEpisodeWithPodcast(nextGuid) ?: return@launch
+            // Something else was started (or playback stopped) in the meantime: leave it alone.
+            if (currentGuid.value != endedGuid) return@launch
+            if (mediaController?.playbackState != Player.STATE_ENDED) return@launch
+            startEpisode(next, saveOutgoing = false)
         }
     }
 
@@ -215,67 +282,73 @@ class PlaybackController(
         runCatching { controllerAsync().await() }.getOrNull()
 
     fun playEpisode(item: EpisodeWithPodcast) {
-        scope.launch {
-            val controller = awaitController() ?: return@launch
+        scope.launch { startEpisode(item, saveOutgoing = true) }
+    }
 
-            // Save the outgoing episode before the player switches items.
-            val previousGuid = currentGuid.value
-            if (previousGuid != null && previousGuid != item.episode.guid && controller.currentMediaItem != null) {
-                persist(
-                    guid = previousGuid,
-                    positionMs = controller.currentPosition.coerceAtLeast(0L),
-                    durationMs = controller.duration.takeIf { it > 0L } ?: _position.value.durationMs,
-                    queueGPodderAction = true
-                )
-            }
+    /**
+     * Loads and plays [item]. [saveOutgoing] saves the episode being replaced first; auto-play
+     * skips that, because the episode that just ended was already saved as played.
+     */
+    private suspend fun startEpisode(item: EpisodeWithPodcast, saveOutgoing: Boolean) {
+        val controller = awaitController() ?: return
 
-            var fresh = repository.getEpisodeWithPodcast(item.episode.guid) ?: item
-            if (fresh.episode.isPlayed) {
-                // Listening again: unplayed, so progress shows and is kept while it plays.
-                repository.setEpisodePlayed(fresh.episode.guid, isPlayed = false)
-                fresh = repository.getEpisodeWithPodcast(fresh.episode.guid) ?: fresh
-            }
-            val episode = fresh.episode
-            val localFile = episode.localFilePath?.let { File(it) }
-            val useLocal = episode.downloadState == DownloadState.DOWNLOADED && localFile?.exists() == true
-            val mediaUri = if (useLocal) Uri.fromFile(localFile) else Uri.parse(episode.audioUrl)
-
-            val artworkUri = episode.artworkUrl.ifBlank { fresh.podcast.artworkUrl }
-                .takeIf { it.isNotBlank() }
-                ?.let { Uri.parse(it) }
-
-            val metadata = MediaMetadata.Builder()
-                .setTitle(episode.title)
-                .setArtist(fresh.podcast.title)
-                .setAlbumTitle(fresh.podcast.title)
-                .apply { if (artworkUri != null) setArtworkUri(artworkUri) }
-                .build()
-
-            val mediaItem = MediaItem.Builder()
-                .setMediaId(episode.guid)
-                .setUri(mediaUri)
-                .setMediaMetadata(metadata)
-                .build()
-
-            val resumePosition = if (episode.isPlayed) 0L else episode.positionMs
-            lastSavedPositionMs = resumePosition
-            sessionStartMs = resumePosition
-
-            currentGuid.value = episode.guid
-            _state.update {
-                it.copy(
-                    currentEpisode = fresh,
-                    isOfflinePlayback = useLocal,
-                    isBuffering = !useLocal
-                )
-            }
-            _position.value = PlaybackPosition(positionMs = resumePosition, durationMs = episode.durationMs)
-
-            controller.setMediaItem(mediaItem, resumePosition)
-            controller.setPlaybackSpeed(_state.value.playbackSpeed)
-            controller.prepare()
-            controller.play()
+        // Save the outgoing episode before the player switches items.
+        val previousGuid = currentGuid.value
+        if (saveOutgoing && previousGuid != null && previousGuid != item.episode.guid && controller.currentMediaItem != null) {
+            persist(
+                guid = previousGuid,
+                positionMs = controller.currentPosition.coerceAtLeast(0L),
+                durationMs = controller.duration.takeIf { it > 0L } ?: _position.value.durationMs,
+                queueGPodderAction = true
+            )
         }
+
+        var fresh = repository.getEpisodeWithPodcast(item.episode.guid) ?: item
+        if (fresh.episode.isPlayed) {
+            // Listening again: unplayed, so progress shows and is kept while it plays.
+            repository.setEpisodePlayed(fresh.episode.guid, isPlayed = false)
+            fresh = repository.getEpisodeWithPodcast(fresh.episode.guid) ?: fresh
+        }
+        val episode = fresh.episode
+        val localFile = episode.localFilePath?.let { File(it) }
+        val useLocal = episode.downloadState == DownloadState.DOWNLOADED && localFile?.exists() == true
+        val mediaUri = if (useLocal) Uri.fromFile(localFile) else Uri.parse(episode.audioUrl)
+
+        val artworkUri = episode.artworkUrl.ifBlank { fresh.podcast.artworkUrl }
+            .takeIf { it.isNotBlank() }
+            ?.let { Uri.parse(it) }
+
+        val metadata = MediaMetadata.Builder()
+            .setTitle(episode.title)
+            .setArtist(fresh.podcast.title)
+            .setAlbumTitle(fresh.podcast.title)
+            .apply { if (artworkUri != null) setArtworkUri(artworkUri) }
+            .build()
+
+        val mediaItem = MediaItem.Builder()
+            .setMediaId(episode.guid)
+            .setUri(mediaUri)
+            .setMediaMetadata(metadata)
+            .build()
+
+        val resumePosition = if (episode.isPlayed) 0L else episode.positionMs
+        lastSavedPositionMs = resumePosition
+        sessionStartMs = resumePosition
+
+        currentGuid.value = episode.guid
+        _state.update {
+            it.copy(
+                currentEpisode = fresh,
+                isOfflinePlayback = useLocal,
+                isBuffering = !useLocal
+            )
+        }
+        _position.value = PlaybackPosition(positionMs = resumePosition, durationMs = episode.durationMs)
+
+        controller.setMediaItem(mediaItem, resumePosition)
+        controller.setPlaybackSpeed(_state.value.playbackSpeed)
+        controller.prepare()
+        controller.play()
     }
 
     fun togglePlayPause() {

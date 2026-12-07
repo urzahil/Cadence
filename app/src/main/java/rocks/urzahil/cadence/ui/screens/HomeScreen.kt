@@ -14,16 +14,20 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Sort
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.DragHandle
 import androidx.compose.material.icons.rounded.DownloadDone
 import androidx.compose.material.icons.rounded.Podcasts
 import androidx.compose.material3.Button
 import androidx.compose.material3.ContainedLoadingIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
@@ -34,11 +38,19 @@ import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import rocks.urzahil.cadence.data.local.EpisodeEntity
@@ -48,6 +60,8 @@ import rocks.urzahil.cadence.playback.PlaybackUiState
 import rocks.urzahil.cadence.ui.EpisodeFilter
 import rocks.urzahil.cadence.ui.components.EpisodeCard
 import rocks.urzahil.cadence.ui.util.FormatUtils
+import sh.calvin.reorderable.ReorderableItem
+import sh.calvin.reorderable.rememberReorderableLazyListState
 
 @Composable
 fun HomeScreen(
@@ -57,8 +71,11 @@ fun HomeScreen(
     lastRefreshEpochMs: Long,
     playbackState: PlaybackUiState,
     playbackPosition: State<PlaybackPosition>,
+    hasCustomOrder: Boolean,
     onSelectFilter: (EpisodeFilter) -> Unit,
     onRefresh: () -> Unit,
+    onReorder: (List<String>) -> Unit,
+    onResetOrder: () -> Unit,
     onOpenEpisode: (String) -> Unit,
     onPlayEpisode: (EpisodeWithPodcast) -> Unit,
     onDownloadEpisode: (EpisodeEntity) -> Unit,
@@ -72,6 +89,46 @@ fun HomeScreen(
     val context = LocalContext.current
     val pullState = rememberPullToRefreshState()
     val currentGuid = playbackState.currentEpisode?.episode?.guid
+    val haptics = LocalHapticFeedback.current
+
+    // The order being dragged, held here until the database reports it back, so the list
+    // doesn't jump to the old order between the drop and the save. Items stay live meanwhile.
+    var pendingOrder by remember { mutableStateOf<List<String>?>(null) }
+    var isDragging by remember { mutableStateOf(false) }
+    val shownEpisodes = remember(episodes, pendingOrder) {
+        val order = pendingOrder ?: return@remember episodes
+        val byGuid = episodes.associateBy { it.episode.guid }
+        val ordered = order.toSet()
+        order.mapNotNull(byGuid::get) + episodes.filter { it.episode.guid !in ordered }
+    }
+    LaunchedEffect(episodes, isDragging) {
+        val order = pendingOrder ?: return@LaunchedEffect
+        if (isDragging) return@LaunchedEffect
+        val guids = episodes.map { it.episode.guid }
+        // Saved, or the list changed under us (an episode finished, a filter changed...).
+        if (guids == order || guids.toSet() != order.toSet()) pendingOrder = null
+    }
+    val listState = rememberLazyListState()
+    val reorderState = rememberReorderableLazyListState(listState) { from, to ->
+        val current = (pendingOrder ?: shownEpisodes.map { it.episode.guid }).toMutableList()
+        val fromIndex = current.indexOf(from.key)
+        val toIndex = current.indexOf(to.key)
+        if (fromIndex >= 0 && toIndex >= 0) {
+            current.add(toIndex, current.removeAt(fromIndex))
+            pendingOrder = current
+            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+        }
+    }
+    // For TalkBack's "Move up" / "Move down": no dragging, saved at once.
+    fun moveBy(guid: String, offset: Int) {
+        val current = shownEpisodes.map { it.episode.guid }.toMutableList()
+        val index = current.indexOf(guid)
+        val target = index + offset
+        if (index < 0 || target !in current.indices) return
+        current.add(target, current.removeAt(index))
+        pendingOrder = current
+        onReorder(current)
+    }
 
     Scaffold(
         modifier = modifier,
@@ -90,6 +147,16 @@ fun HomeScreen(
                                 text = "Updated ${FormatUtils.formatTimestamp(context, lastRefreshEpochMs)}",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                },
+                actions = {
+                    if (hasCustomOrder) {
+                        IconButton(onClick = onResetOrder) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.Sort,
+                                contentDescription = "Sort oldest first"
                             )
                         }
                     }
@@ -175,26 +242,66 @@ fun HomeScreen(
                     }
                 } else {
                     LazyColumn(
+                        state = listState,
                         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 16.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                         modifier = Modifier.fillMaxSize()
                     ) {
-                        items(items = episodes, key = { it.episode.guid }) { item ->
+                        items(items = shownEpisodes, key = { it.episode.guid }) { item ->
                             val isCurrent = currentGuid == item.episode.guid
-                            EpisodeCard(
-                                item = item,
-                                isCurrentEpisode = isCurrent,
-                                isPlaying = playbackState.isPlaying,
-                                livePosition = if (isCurrent) playbackPosition else null,
-                                onClick = { onOpenEpisode(item.episode.guid) },
-                                onPlayClick = { onPlayEpisode(item) },
-                                onDownloadClick = { onDownloadEpisode(item.episode) },
-                                onCancelDownloadClick = { onCancelDownload(item.episode.guid) },
-                                onDeleteDownloadClick = { onDeleteDownload(item.episode) },
-                                onTogglePlayedClick = { onTogglePlayed(item.episode) },
-                                onOpenPodcastClick = { onOpenPodcast(item.podcast.feedUrl) },
-                                modifier = Modifier.animateItem()
-                            )
+                            ReorderableItem(reorderState, key = item.episode.guid) { dragging ->
+                                EpisodeCard(
+                                    item = item,
+                                    isCurrentEpisode = isCurrent,
+                                    isPlaying = playbackState.isPlaying,
+                                    livePosition = if (isCurrent) playbackPosition else null,
+                                    onClick = { onOpenEpisode(item.episode.guid) },
+                                    onPlayClick = { onPlayEpisode(item) },
+                                    onDownloadClick = { onDownloadEpisode(item.episode) },
+                                    onCancelDownloadClick = { onCancelDownload(item.episode.guid) },
+                                    onDeleteDownloadClick = { onDeleteDownload(item.episode) },
+                                    onTogglePlayedClick = { onTogglePlayed(item.episode) },
+                                    onOpenPodcastClick = { onOpenPodcast(item.podcast.feedUrl) },
+                                    trailingAction = {
+                                        IconButton(
+                                            onClick = {},
+                                            modifier = Modifier
+                                                .draggableHandle(
+                                                    onDragStarted = {
+                                                        isDragging = true
+                                                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                    },
+                                                    onDragStopped = {
+                                                        isDragging = false
+                                                        pendingOrder?.let(onReorder)
+                                                    }
+                                                )
+                                                .semantics {
+                                                    customActions = listOf(
+                                                        CustomAccessibilityAction("Move up") {
+                                                            moveBy(item.episode.guid, -1)
+                                                            true
+                                                        },
+                                                        CustomAccessibilityAction("Move down") {
+                                                            moveBy(item.episode.guid, 1)
+                                                            true
+                                                        }
+                                                    )
+                                                }
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.DragHandle,
+                                                contentDescription = "Reorder ${item.episode.title}",
+                                                tint = if (dragging) {
+                                                    MaterialTheme.colorScheme.primary
+                                                } else {
+                                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                                }
+                                            )
+                                        }
+                                    }
+                                )
+                            }
                         }
                     }
                 }

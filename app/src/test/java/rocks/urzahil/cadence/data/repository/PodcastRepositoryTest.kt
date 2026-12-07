@@ -268,6 +268,36 @@ class PodcastRepositoryTest {
     }
 
     @Test
+    fun upNextFollowsTheUsersOrderThenPutsNewEpisodesAfterIt() = runBlocking {
+        val threeEpisodes = twoEpisodes + TestFeeds.Item(
+            guid = "ep-3", title = "Three", audioPath = "/three.mp3", pubDate = "Wed, 03 Dec 2026 10:00:00 GMT"
+        )
+        serveFeed("/feed.xml", "Show", threeEpisodes)
+        val feedUrl = url("/feed.xml")
+        repository.subscribeToFeed(feedUrl)
+        fun key(guid: String) = episodeKey(feedUrl, guid)
+        suspend fun titles() = repository.getUpNext().map { it.episode.title }
+        assertEquals(listOf("One", "Two", "Three"), titles())
+
+        repository.setUpNextOrder(listOf(key("ep-3"), key("ep-1"), key("ep-2")))
+        assertEquals(listOf("Three", "One", "Two"), titles())
+        assertEquals(titles(), repository.observeUpNext().first().map { it.episode.title })
+        assertTrue(repository.observeHasUpNextOrder().first())
+
+        // A newly published episode joins after the ordered ones, and a refresh keeps the order.
+        serveFeed(
+            "/feed.xml", "Show",
+            threeEpisodes + TestFeeds.Item(guid = "ep-4", title = "Four", audioPath = "/four.mp3", pubDate = "Thu, 04 Dec 2026 10:00:00 GMT")
+        )
+        repository.refreshAll()
+        assertEquals(listOf("Three", "One", "Two", "Four"), titles())
+
+        repository.clearUpNextOrder()
+        assertEquals(listOf("One", "Two", "Three", "Four"), titles())
+        assertFalse(repository.observeHasUpNextOrder().first())
+    }
+
+    @Test
     fun gPodderSyncResolvesConflictsAndAppliesUrlRewrites() = runBlocking {
         val oldFeedUrl = url("/feed.xml")
         val newFeedUrl = url("/feed-clean.xml")

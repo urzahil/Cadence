@@ -53,7 +53,9 @@ data class PlaybackPreferences(
     val autoDownloadNewEpisodes: Boolean = false,
     val autoDownloadUnmeteredOnly: Boolean = true,
     val autoDeletePlayedDownloads: Boolean = false,
-    val autoDeletePlayedHours: Int = 24
+    val autoDeletePlayedHours: Int = 24,
+    /** When an episode ends, start the one after it in Up Next. */
+    val autoPlayNext: Boolean = true
 )
 
 /** The once-a-day background refresh of feeds and gPodder. */
@@ -99,6 +101,7 @@ class SyncPreferences(
         val AUTO_DOWNLOAD_WIFI_ONLY = booleanPreferencesKey("auto_download_wifi_only")
         val AUTO_DELETE_PLAYED_DOWNLOADS = booleanPreferencesKey("auto_delete_played_downloads")
         val AUTO_DELETE_PLAYED_HOURS = intPreferencesKey("auto_delete_played_hours")
+        val AUTO_PLAY_NEXT = booleanPreferencesKey("auto_play_next")
         val PODCAST_LIST_LAYOUT = stringPreferencesKey("podcast_list_layout")
         val DAILY_REFRESH_ENABLED = booleanPreferencesKey("daily_refresh_enabled")
         val DAILY_REFRESH_HOUR = intPreferencesKey("daily_refresh_hour")
@@ -144,7 +147,8 @@ class SyncPreferences(
             autoDownloadNewEpisodes = prefs[Keys.AUTO_DOWNLOAD_NEW_EPISODES] ?: false,
             autoDownloadUnmeteredOnly = prefs[Keys.AUTO_DOWNLOAD_WIFI_ONLY] ?: true,
             autoDeletePlayedDownloads = prefs[Keys.AUTO_DELETE_PLAYED_DOWNLOADS] ?: false,
-            autoDeletePlayedHours = prefs[Keys.AUTO_DELETE_PLAYED_HOURS] ?: 24
+            autoDeletePlayedHours = prefs[Keys.AUTO_DELETE_PLAYED_HOURS] ?: 24,
+            autoPlayNext = prefs[Keys.AUTO_PLAY_NEXT] ?: true
         )
     }
 
@@ -287,6 +291,12 @@ class SyncPreferences(
     suspend fun setAutoDeletePlayedHours(hours: Int) {
         dataStore.edit { prefs ->
             prefs[Keys.AUTO_DELETE_PLAYED_HOURS] = hours.coerceIn(1, 720)
+        }
+    }
+
+    suspend fun setAutoPlayNext(enabled: Boolean) {
+        dataStore.edit { prefs ->
+            prefs[Keys.AUTO_PLAY_NEXT] = enabled
         }
     }
 

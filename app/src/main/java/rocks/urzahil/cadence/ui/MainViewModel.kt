@@ -18,6 +18,7 @@ import rocks.urzahil.cadence.data.repository.runCatchingCancellable
 import rocks.urzahil.cadence.playback.PlaybackController
 import rocks.urzahil.cadence.playback.PlaybackPosition
 import rocks.urzahil.cadence.playback.PlaybackUiState
+import rocks.urzahil.cadence.ui.util.mergeReorderedSubset
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
@@ -88,6 +89,10 @@ class MainViewModel(
             EpisodeFilter.DOWNLOADED -> episodes.filter { it.episode.downloadState == DownloadState.DOWNLOADED }
         }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    /** Whether the user has put Up Next in an order of their own (offers "Sort oldest first"). */
+    val hasCustomUpNextOrder: StateFlow<Boolean> = repository.observeHasUpNextOrder()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), false)
 
     val gPodderConfig: StateFlow<GPodderConfig> = repository.syncPreferences.gPodderConfig
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), GPodderConfig())
@@ -164,6 +169,32 @@ class MainViewModel(
 
     fun setAutoDownloadUnmeteredOnly(enabled: Boolean) {
         viewModelScope.launch { repository.syncPreferences.setAutoDownloadUnmeteredOnly(enabled) }
+    }
+
+    fun setAutoPlayNext(enabled: Boolean) {
+        viewModelScope.launch { repository.syncPreferences.setAutoPlayNext(enabled) }
+    }
+
+    /**
+     * Saves the order the user dragged the shown Up Next episodes into. With a filter on, only
+     * part of Up Next is shown: the hidden episodes keep their places around the moved ones.
+     */
+    fun reorderUpNext(shownGuids: List<String>) {
+        viewModelScope.launch {
+            val fullOrder = repository.getUpNext().map { it.episode.guid }
+            repository.setUpNextOrder(mergeReorderedSubset(fullOrder, shownGuids))
+        }
+    }
+
+    /** Puts Up Next back to oldest first, with Undo. */
+    fun resetUpNextOrder() {
+        viewModelScope.launch {
+            val previous = repository.getUpNext().map { it.episode.guid }
+            repository.clearUpNextOrder()
+            post("Up Next sorted oldest first", actionLabel = "Undo") {
+                viewModelScope.launch { repository.setUpNextOrder(previous) }
+            }
+        }
     }
 
     fun setAutoDeletePlayedDownloads(enabled: Boolean) {
