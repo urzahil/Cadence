@@ -8,7 +8,9 @@ import kotlinx.coroutines.launch
 import okhttp3.Call
 import okhttp3.Interceptor
 import okhttp3.Response
+import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.io.InputStream
 import java.util.concurrent.atomic.AtomicBoolean
 
 /** Sent with every request: some podcast hosts block the default `okhttp/x.y` agent. */
@@ -50,5 +52,49 @@ suspend fun <T> Call.executeCancellable(block: suspend (Response) -> T): T = cor
     } finally {
         finished.set(true)
         watcher.cancel()
+    }
+}
+
+/**
+ * Reads at most [limit] bytes, failing rather than letting one oversized document fill memory.
+ * Feeds and OPML files are text in the tens or hundreds of kilobytes; anything far past that is
+ * a mistake (a wrong URL, a media file) and should be reported, not buffered.
+ */
+fun InputStream.readAtMost(limit: Int, what: String): ByteArray {
+    val buffer = ByteArrayOutputStream()
+    val chunk = ByteArray(16 * 1024)
+    while (true) {
+        val read = read(chunk)
+        if (read == -1) break
+        if (buffer.size().toLong() + read > limit) {
+            throw IOException("$what is larger than ${limit / (1024 * 1024)} MB")
+        }
+        buffer.write(chunk, 0, read)
+    }
+    return buffer.toByteArray()
+}
+
+/** Wraps this stream so reading past [limit] bytes fails; see [readAtMost]. */
+fun InputStream.limitedTo(limit: Long, what: String): InputStream = LimitedInputStream(this, limit, what)
+
+private class LimitedInputStream(
+    private val delegate: InputStream,
+    private val limit: Long,
+    private val what: String
+) : InputStream() {
+    private var consumed = 0L
+
+    override fun read(): Int = delegate.read().also { if (it != -1) count(1) }
+
+    override fun read(b: ByteArray, off: Int, len: Int): Int =
+        delegate.read(b, off, len).also { if (it > 0) count(it) }
+
+    override fun available(): Int = delegate.available()
+
+    override fun close() = delegate.close()
+
+    private fun count(bytes: Int) {
+        consumed += bytes
+        if (consumed > limit) throw IOException("$what is larger than ${limit / (1024 * 1024)} MB")
     }
 }

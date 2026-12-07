@@ -138,9 +138,12 @@ class SyncPreferences(
         )
     }.distinctUntilChanged().flowOn(Dispatchers.IO)
 
+    // distinctUntilChanged on each of these: DataStore re-emits the whole preference set on
+    // every write, so without it changing the playback speed also woke every collector of the
+    // layout, the refresh time and so on.
     val lastFeedRefreshEpochMs: Flow<Long> = dataStore.data.map { prefs ->
         prefs[Keys.LAST_FEED_REFRESH_EPOCH] ?: 0L
-    }
+    }.distinctUntilChanged()
 
     val playbackPreferences: Flow<PlaybackPreferences> = dataStore.data.map { prefs ->
         PlaybackPreferences(
@@ -154,13 +157,13 @@ class SyncPreferences(
             autoPlayNext = prefs[Keys.AUTO_PLAY_NEXT] ?: true,
             showRemainingTime = prefs[Keys.SHOW_REMAINING_TIME] ?: false
         )
-    }
+    }.distinctUntilChanged()
 
     val podcastListLayout: Flow<PodcastListLayout> = dataStore.data.map { prefs ->
         prefs[Keys.PODCAST_LIST_LAYOUT]
             ?.let { stored -> PodcastListLayout.entries.firstOrNull { it.name == stored } }
             ?: PodcastListLayout.GRID
-    }
+    }.distinctUntilChanged()
 
     val dailyRefreshSettings: Flow<DailyRefreshSettings> = dataStore.data.map { prefs ->
         val defaults = DailyRefreshSettings()
@@ -248,6 +251,10 @@ class SyncPreferences(
             prefs.remove(Keys.GPODDER_LAST_EP_SYNC)
             prefs.remove(Keys.GPODDER_LAST_SYNC_EPOCH)
         }
+        // After the write, not before: the plaintext must not outlive the disconnect in memory,
+        // and clearing first would let a read racing the write re-cache it from the stored
+        // ciphertext. Once that is gone, [decryptPassword] returns early and caches nothing.
+        decryptedPassword = null
     }
 
     suspend fun updateLastFeedRefresh(epochMs: Long = System.currentTimeMillis()) {

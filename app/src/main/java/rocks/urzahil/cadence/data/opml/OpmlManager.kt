@@ -27,13 +27,12 @@ object OpmlManager {
             if (eventType == XmlPullParser.START_TAG &&
                 parser.name.orEmpty().lowercase(Locale.US) == "outline"
             ) {
-                val xmlUrl = parser.getAttributeValue(null, "xmlUrl")
-                    ?: parser.getAttributeValue(null, "xmlurl")
+                val xmlUrl = parser.attributeIgnoringCase("xmlUrl")
                 if (!xmlUrl.isNullOrBlank()) {
                     val trimmedUrl = xmlUrl.trim()
                     if (seenUrls.add(trimmedUrl)) {
-                        val title = parser.getAttributeValue(null, "title")
-                            ?: parser.getAttributeValue(null, "text")
+                        val title = parser.attributeIgnoringCase("title")
+                            ?: parser.attributeIgnoringCase("text")
                             ?: trimmedUrl
                         entries += OpmlFeedEntry(title = title.trim(), feedUrl = trimmedUrl)
                     }
@@ -43,6 +42,16 @@ object OpmlManager {
         }
         return entries
     }
+
+    /**
+     * The attribute named [name] whatever its case. OPML exporters spell the feed attribute
+     * `xmlUrl`, `xmlurl` and `xmlURL`, and an unrecognised spelling silently dropped the whole
+     * subscription.
+     */
+    private fun XmlPullParser.attributeIgnoringCase(name: String): String? =
+        (0 until attributeCount)
+            .firstOrNull { getAttributeName(it).orEmpty().equals(name, ignoreCase = true) }
+            ?.let { getAttributeValue(it) }
 
     fun export(podcasts: List<PodcastEntity>): String {
         val writer = StringWriter()

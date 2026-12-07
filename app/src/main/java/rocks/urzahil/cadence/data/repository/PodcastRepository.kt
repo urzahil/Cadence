@@ -19,6 +19,8 @@ import rocks.urzahil.cadence.data.local.PendingSubscriptionChangeEntity
 import rocks.urzahil.cadence.data.local.PodcastEntity
 import rocks.urzahil.cadence.data.local.episodeKey
 import rocks.urzahil.cadence.data.network.executeCancellable
+import rocks.urzahil.cadence.data.network.limitedTo
+import rocks.urzahil.cadence.data.network.readAtMost
 import rocks.urzahil.cadence.data.opml.OpmlManager
 import rocks.urzahil.cadence.data.preferences.GPodderConfig
 import rocks.urzahil.cadence.data.preferences.SyncPreferences
@@ -98,6 +100,14 @@ class PodcastRepository(
     val downloadStorageFailures: Flow<EpisodeEntity> = downloadManager.storageFailures
 
     suspend fun getEpisodeWithPodcast(guid: String): EpisodeWithPodcast? = episodeDao.getEpisodeWithPodcast(guid)
+
+    /**
+     * The key of the subscribed episode with this audio URL. Episode keys are feed-scoped, so a
+     * gPodder URL rewrite re-keys every episode of the feed; this is how whatever is playing
+     * finds itself again (see PlaybackController).
+     */
+    suspend fun getSubscribedEpisodeGuidByAudioUrl(audioUrl: String): String? =
+        withContext(ioDispatcher) { episodeDao.getSubscribedEpisodeByAudioUrl(audioUrl)?.guid }
     suspend fun getUnplayedEpisodes(feedUrl: String): List<EpisodeEntity> = episodeDao.getUnplayedEpisodes(feedUrl)
     suspend fun getUnplayedEpisodes(feedUrls: Collection<String>): List<EpisodeEntity> =
         feedUrls.distinct().chunked(SQL_IN_CHUNK_SIZE).flatMap { episodeDao.getUnplayedEpisodesForFeeds(it) }
@@ -149,7 +159,8 @@ class PodcastRepository(
 
     /** Reads the OPML document itself, so the stream is never used after it is closed. */
     suspend fun importOpml(uri: Uri): OpmlImportResult = withContext(ioDispatcher) {
-        val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+        val bytes = context.contentResolver.openInputStream(uri)
+            ?.use { it.readAtMost(MAX_OPML_BYTES, "That file") }
             ?: throw IllegalArgumentException("Could not open the selected file")
         val entries = OpmlManager.parse(ByteArrayInputStream(bytes))
         val results = entries.mapConcurrently(FEED_FETCH_CONCURRENCY) { entry ->
@@ -381,7 +392,12 @@ class PodcastRepository(
         // 1. Subscriptions first, so remote additions, removals and URL rewrites decide what gets refreshed.
         val subscriptionSync = if (config.isConfigured) {
             runCatchingCancellable { syncSubscriptions(config) }
-                .onFailure { err -> gPodderErrors += describeGPodderError(err) }
+                .onFailure { err ->
+                    gPodderErrors += describeGPodderError(err)
+                    // The stored session is no good: drop it so the next sync logs in again
+                    // (see GPodderClient.ensureLogin).
+                    if (err is GPodderException && err.isAuthError) gPodderClient.clearSession()
+                }
                 .getOrNull()
         } else {
             null
@@ -447,7 +463,10 @@ class PodcastRepository(
                     gPodderErrors += "${subscriptionSync.failedFeeds.size} gPodder subscription change(s) " +
                         "couldn't be applied; retrying on next sync"
                 }
-            }.onFailure { err -> gPodderErrors += describeGPodderError(err) }
+            }.onFailure { err ->
+                gPodderErrors += describeGPodderError(err)
+                if (err is GPodderException && err.isAuthError) gPodderClient.clearSession()
+            }
         }
 
         syncPreferences.updateLastFeedRefresh(System.currentTimeMillis())
@@ -488,7 +507,7 @@ class PodcastRepository(
     )
 
     private suspend fun syncSubscriptions(config: GPodderConfig): SubscriptionSyncResult {
-        gPodderClient.login(config)
+        gPodderClient.ensureLogin(config)
 
         // Pull remote subscription changes. A local change still waiting to be uploaded
         // wins over the remote one for the same feed.
@@ -632,7 +651,8 @@ class PodcastRepository(
             val oldPodcast = podcastDao.getPodcast(oldUrl) ?: return@withTransaction emptyList<String>()
             val existingNew = podcastDao.getPodcast(newUrl)
             val files = if (existingNew == null) {
-                podcastDao.upsertPodcast(oldPodcast.copy(feedUrl = newUrl))
+                // The validators belong to the old URL; the new one is a different resource.
+                podcastDao.upsertPodcast(oldPodcast.copy(feedUrl = newUrl, etag = null, lastModified = null))
                 emptyList<String>()
             } else {
                 podcastDao.upsertPodcast(
@@ -681,6 +701,8 @@ class PodcastRepository(
                 positionMs = maxOf(target.positionMs, old.positionMs),
                 isPlayed = target.isPlayed || old.isPlayed,
                 playedAtEpochMs = maxOf(target.playedAtEpochMs, old.playedAtEpochMs),
+                // The place the user dragged this episode to survives the merge.
+                upNextRank = target.upNextRank ?: old.upNextRank,
                 downloadState = if (keepOldDownload) old.downloadState else target.downloadState,
                 downloadProgress = if (keepOldDownload) old.downloadProgress else target.downloadProgress,
                 localFilePath = if (keepOldDownload) old.localFilePath else target.localFilePath,
@@ -751,7 +773,10 @@ class PodcastRepository(
                 }
                 val body = response.body ?: throw IllegalStateException("Empty RSS response")
                 FeedFetch.Parsed(
-                    feed = rssFeedParser.parse(feedUrl, body.byteStream()),
+                    feed = rssFeedParser.parse(
+                        feedUrl,
+                        body.byteStream().limitedTo(MAX_FEED_BYTES, "That feed")
+                    ),
                     etag = response.header("ETag"),
                     lastModified = response.header("Last-Modified")
                 )
@@ -825,6 +850,14 @@ class PodcastRepository(
 
         /** `304 Not Modified`: the stored copy of the feed is still current. */
         private const val HTTP_NOT_MODIFIED = 304
+
+        /**
+         * Caps on documents read into memory. Both are far above any real podcast feed or
+         * subscription list, and stop a wrong URL (an audio file, a huge page) from being
+         * buffered until the app dies.
+         */
+        private const val MAX_FEED_BYTES = 20L * 1024 * 1024
+        private const val MAX_OPML_BYTES = 8 * 1024 * 1024
 
         /** Stays well under SQLite's bound-variable limit (999 on older Android versions). */
         const val SQL_IN_CHUNK_SIZE = 500

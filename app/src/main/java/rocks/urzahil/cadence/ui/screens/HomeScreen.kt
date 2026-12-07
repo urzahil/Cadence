@@ -275,7 +275,15 @@ fun HomeScreen(
                                                     },
                                                     onDragStopped = {
                                                         isDragging = false
-                                                        pendingOrder?.let(onReorder)
+                                                        // Dropping an item back where it came
+                                                        // from is not a reorder: saving it
+                                                        // would switch Up Next to a custom
+                                                        // order and offer to reset it, for a
+                                                        // list that never changed.
+                                                        val dbOrder = episodes.map { e -> e.episode.guid }
+                                                        pendingOrder
+                                                            ?.takeIf { it != dbOrder }
+                                                            ?.let(onReorder)
                                                     }
                                                 )
                                                 .semantics {

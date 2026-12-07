@@ -35,6 +35,15 @@ object FormatUtils {
     fun formatDateShort(context: Context, epochMs: Long): String {
         if (epochMs <= 0L) return ""
         val now = System.currentTimeMillis()
+        // Feeds do publish episodes stamped in the future (a wrong clock or time zone). The
+        // difference is then negative, which read as "Just now" for days on end.
+        if (epochMs > now) {
+            return DateUtils.formatDateTime(
+                context,
+                epochMs,
+                DateUtils.FORMAT_SHOW_DATE or DateUtils.FORMAT_ABBREV_MONTH
+            )
+        }
         val diffHours = TimeUnit.MILLISECONDS.toHours(now - epochMs)
         return when {
             diffHours < 1 -> "Just now"

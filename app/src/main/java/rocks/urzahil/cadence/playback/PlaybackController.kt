@@ -176,7 +176,9 @@ class PlaybackController(
             currentGuid
                 .flatMapLatest { guid -> guid?.let { repository.observeEpisode(it) } ?: flowOf(null) }
                 .collect { live ->
-                    if (live != null && live.episode.guid == currentGuid.value) {
+                    if (live == null) {
+                        followFeedRename()
+                    } else if (live.episode.guid == currentGuid.value) {
                         _state.update { it.copy(currentEpisode = live) }
                         if (_state.value.isOfflinePlayback && live.episode.downloadState != DownloadState.DOWNLOADED) {
                             switchToStream(live)
@@ -184,6 +186,21 @@ class PlaybackController(
                     }
                 }
         }
+    }
+
+    /**
+     * The playing episode's row disappeared. A gPodder URL rewrite re-keys every episode of a
+     * feed (keys are feed-scoped), which used to leave [currentGuid] pointing at nothing: every
+     * later progress save looked up a key that no longer existed and was silently dropped.
+     * The audio URL doesn't change, so it leads to the same episode under its new key.
+     */
+    private suspend fun followFeedRename() {
+        val missingGuid = currentGuid.value ?: return
+        val audioUrl = _state.value.currentEpisode?.episode?.audioUrl?.takeIf { it.isNotBlank() } ?: return
+        val movedGuid = repository.getSubscribedEpisodeGuidByAudioUrl(audioUrl) ?: return
+        // Something else was started while the lookup ran, or there is nothing to follow.
+        if (currentGuid.value != missingGuid || movedGuid == missingGuid) return
+        currentGuid.value = movedGuid
     }
 
     /**
@@ -255,6 +272,10 @@ class PlaybackController(
         }
         val position = controller.currentPosition.coerceAtLeast(0L)
         val wasPlaying = controller.playWhenReady
+        // The swap is not listening: without this the next save measures the "listened" span
+        // from wherever the previous session started and can queue a bogus gPodder action.
+        sessionStartMs = position
+        lastSavedPositionMs = position
         val streamItem = current.buildUpon().setUri(Uri.parse(item.episode.audioUrl)).build()
         controller.setMediaItem(streamItem, position)
         controller.prepare()

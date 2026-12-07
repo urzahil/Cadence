@@ -29,6 +29,8 @@ import androidx.compose.material.icons.rounded.Remove
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material.icons.rounded.Sync
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -37,6 +39,7 @@ import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -63,6 +66,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import rocks.urzahil.cadence.data.preferences.DailyRefreshSettings
@@ -71,9 +75,7 @@ import rocks.urzahil.cadence.data.preferences.PlaybackPreferences
 import rocks.urzahil.cadence.data.preferences.SyncPreferences
 import rocks.urzahil.cadence.ui.components.ConfirmDialog
 import rocks.urzahil.cadence.ui.util.FormatUtils
-import java.time.format.FormatStyle
-import java.time.format.DateTimeFormatter
-import java.time.LocalTime
+import java.util.Calendar
 
 @Composable
 fun SettingsScreen(
@@ -240,96 +242,31 @@ fun SettingsScreen(
                         }
                     }
 
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            // The whole row toggles, and TalkBack reads label and state as one switch.
-                            .toggleable(
-                                value = playbackPreferences.autoDownloadNewEpisodes,
-                                role = Role.Switch,
-                                onValueChange = onSetAutoDownloadNewEpisodes
-                            ),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
-                            Text(
-                                text = "Download new episodes",
-                                style = MaterialTheme.typography.titleMedium
-                            )
-                            Text(
-                                text = "Automatically download newly published episodes on refresh",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        Switch(
-                            checked = playbackPreferences.autoDownloadNewEpisodes,
-                            onCheckedChange = null
-                        )
-                    }
+                    SettingsSwitchRow(
+                        title = "Download new episodes",
+                        subtitle = "Automatically download newly published episodes on refresh",
+                        checked = playbackPreferences.autoDownloadNewEpisodes,
+                        onCheckedChange = onSetAutoDownloadNewEpisodes
+                    )
 
                     if (playbackPreferences.autoDownloadNewEpisodes) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .toggleable(
-                                    value = playbackPreferences.autoDownloadUnmeteredOnly,
-                                    role = Role.Switch,
-                                    onValueChange = onSetAutoDownloadUnmeteredOnly
-                                )
-                                .padding(start = 12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
-                                Text(
-                                    text = "Unmetered networks only",
-                                    style = MaterialTheme.typography.titleSmall
-                                )
-                                Text(
-                                    text = "Only auto-download on Wi-Fi or other networks that aren't metered",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                            Switch(
-                                checked = playbackPreferences.autoDownloadUnmeteredOnly,
-                                onCheckedChange = null
-                            )
-                        }
+                        SettingsSwitchRow(
+                            title = "Unmetered networks only",
+                            subtitle = "Only auto-download on Wi-Fi or other networks that aren't metered",
+                            checked = playbackPreferences.autoDownloadUnmeteredOnly,
+                            onCheckedChange = onSetAutoDownloadUnmeteredOnly,
+                            indented = true
+                        )
                     }
 
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
 
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            // The whole row toggles, and TalkBack reads label and state as one switch.
-                            .toggleable(
-                                value = playbackPreferences.autoDeletePlayedDownloads,
-                                role = Role.Switch,
-                                onValueChange = onSetAutoDeletePlayedDownloads
-                            ),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
-                            Text(
-                                text = "Auto-delete played episodes",
-                                style = MaterialTheme.typography.titleMedium
-                            )
-                            Text(
-                                text = "Remove downloaded files after they have been played",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        Switch(
-                            checked = playbackPreferences.autoDeletePlayedDownloads,
-                            onCheckedChange = null
-                        )
-                    }
+                    SettingsSwitchRow(
+                        title = "Auto-delete played episodes",
+                        subtitle = "Remove downloaded files after they have been played",
+                        checked = playbackPreferences.autoDeletePlayedDownloads,
+                        onCheckedChange = onSetAutoDeletePlayedDownloads
+                    )
 
                     if (playbackPreferences.autoDeletePlayedDownloads) {
                         val hourSteps = listOf(1, 2, 6, 12, 24, 48, 72, 168)
@@ -452,14 +389,32 @@ fun SettingsScreen(
                         modifier = Modifier.fillMaxWidth()
                     )
 
+                    var passwordVisible by rememberSaveable { mutableStateOf(false) }
                     OutlinedTextField(
                         value = password,
                         onValueChange = { password = it },
                         label = { Text("Password") },
-                        visualTransformation = PasswordVisualTransformation(),
+                        visualTransformation = if (passwordVisible) {
+                            VisualTransformation.None
+                        } else {
+                            PasswordVisualTransformation()
+                        },
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
                         singleLine = true,
                         enabled = !isGPodderBusy,
+                        trailingIcon = {
+                            // Long server passwords are easy to mistype with no way to check.
+                            IconButton(onClick = { passwordVisible = !passwordVisible }) {
+                                Icon(
+                                    imageVector = if (passwordVisible) {
+                                        Icons.Rounded.VisibilityOff
+                                    } else {
+                                        Icons.Rounded.Visibility
+                                    },
+                                    contentDescription = if (passwordVisible) "Hide password" else "Show password"
+                                )
+                            }
+                        },
                         modifier = Modifier.fillMaxWidth()
                     )
 
@@ -560,9 +515,18 @@ fun SettingsScreen(
                             enabled = !isImportingOpml,
                             modifier = Modifier.weight(1f)
                         ) {
-                            Icon(Icons.Rounded.FileUpload, contentDescription = null, modifier = Modifier.size(18.dp))
+                            if (isImportingOpml) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier
+                                        .size(18.dp)
+                                        .semantics { contentDescription = "Importing" },
+                                    strokeWidth = 2.dp
+                                )
+                            } else {
+                                Icon(Icons.Rounded.FileUpload, contentDescription = null, modifier = Modifier.size(18.dp))
+                            }
                             Spacer(Modifier.size(6.dp))
-                            Text("Import")
+                            Text(if (isImportingOpml) "Importing…" else "Import")
                         }
                         OutlinedButton(
                             onClick = onExportOpml,
@@ -642,9 +606,14 @@ private fun DailyRefreshCard(
 ) {
     val context = LocalContext.current
     var showTimePicker by rememberSaveable { mutableStateOf(false) }
-    val formattedTime = remember(settings.hour, settings.minute) {
-        LocalTime.of(settings.hour, settings.minute)
-            .format(DateTimeFormatter.ofLocalizedTime(FormatStyle.SHORT))
+    // Android's own 12/24-hour setting, which is what the TimePicker below follows. A
+    // java.time localized format uses the JVM locale instead, so the two disagreed.
+    val formattedTime = remember(settings.hour, settings.minute, context) {
+        val at = Calendar.getInstance().apply {
+            set(Calendar.HOUR_OF_DAY, settings.hour)
+            set(Calendar.MINUTE, settings.minute)
+        }
+        DateFormat.getTimeFormat(context).format(at.time)
     }
 
     ElevatedCard(
