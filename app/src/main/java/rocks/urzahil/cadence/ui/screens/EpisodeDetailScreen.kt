@@ -130,19 +130,12 @@ fun EpisodeDetailScreen(
                 }
             }
 
-            val position = if (isCurrent) {
-                val live = playbackPosition.value
-                PlaybackPosition(live.positionMs, live.durationMs.takeIf { it > 0L } ?: episode.durationMs)
-            } else {
-                PlaybackPosition(episode.positionMs, episode.durationMs)
-            }
-            if (position.positionMs > 0 && position.durationMs > 0 && !episode.isPlayed) {
-                EpisodeProgress(
-                    position = position,
-                    animate = isPlaying,
-                    showRemainingTime = showRemainingTime
-                )
-            }
+            EpisodeDetailProgress(
+                episode = episode,
+                livePosition = playbackPosition.takeIf { isCurrent },
+                isPlaying = isPlaying,
+                showRemainingTime = showRemainingTime
+            )
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -179,5 +172,34 @@ fun EpisodeDetailScreen(
                 ShowNotes(episode.description)
             }
         }
+    }
+}
+
+/**
+ * The progress bar, in its own composable so that reading the live position — which ticks
+ * twice a second while the episode plays — doesn't re-run the rest of the screen (artwork,
+ * titles, buttons and the show notes) along with it.
+ *
+ * @param livePosition the player's position, or null to show the episode's saved progress.
+ */
+@Composable
+private fun EpisodeDetailProgress(
+    episode: EpisodeEntity,
+    livePosition: State<PlaybackPosition>?,
+    isPlaying: Boolean,
+    showRemainingTime: Boolean
+) {
+    val position = if (livePosition != null) {
+        val live = livePosition.value
+        PlaybackPosition(live.positionMs, live.durationMs.takeIf { it > 0L } ?: episode.durationMs)
+    } else {
+        PlaybackPosition(episode.positionMs, episode.durationMs)
+    }
+    if (position.positionMs > 0 && position.durationMs > 0 && !episode.isPlayed) {
+        EpisodeProgress(
+            position = position,
+            animate = isPlaying,
+            showRemainingTime = showRemainingTime
+        )
     }
 }

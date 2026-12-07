@@ -69,6 +69,9 @@ class PlaybackController(
     private var mediaController: MediaController? = null
     private var tickerJob: Job? = null
 
+    /** The in-flight [startEpisode]; see [playEpisode]. */
+    private var startEpisodeJob: Job? = null
+
     private val _state = MutableStateFlow(PlaybackUiState())
     val state: StateFlow<PlaybackUiState> = _state.asStateFlow()
 
@@ -116,7 +119,9 @@ class PlaybackController(
             _state.update { it.copy(isBuffering = playbackState == Player.STATE_BUFFERING) }
             _position.update { it.copy(durationMs = duration) }
             if (playbackState == Player.STATE_ENDED) {
-                persistCurrent(queueGPodderAction = true, force = true)
+                // The player reached the end of the file, so the episode is played however the
+                // position compares with the duration the feed or the header claims.
+                persistCurrent(queueGPodderAction = true, force = true, markPlayed = true)
                 playNextAfterEnded()
             }
         }
@@ -223,7 +228,9 @@ class PlaybackController(
         if (!autoPlayNext) return
         val endedGuid = currentGuid.value ?: return
         val nextGuid = UpNextFollower.resolveNext(follower, endedGuid, upNextGuids) ?: return
-        scope.launch {
+        // Tracked like a tap, so a tap landing now cancels this instead of racing it.
+        startEpisodeJob?.cancel()
+        startEpisodeJob = scope.launch {
             val next = repository.getEpisodeWithPodcast(nextGuid) ?: return@launch
             // Something else was started (or playback stopped) in the meantime: leave it alone.
             if (currentGuid.value != endedGuid) return@launch
@@ -282,7 +289,11 @@ class PlaybackController(
         runCatching { controllerAsync().await() }.getOrNull()
 
     fun playEpisode(item: EpisodeWithPodcast) {
-        scope.launch { startEpisode(item, saveOutgoing = true) }
+        // Starting an episode waits on the controller and on two database reads, so two quick
+        // taps could finish out of order and leave the first-tapped episode playing. The
+        // latest request wins: cancel whichever one is still on its way.
+        startEpisodeJob?.cancel()
+        startEpisodeJob = scope.launch { startEpisode(item, saveOutgoing = true) }
     }
 
     /**
@@ -483,16 +494,23 @@ class PlaybackController(
     private fun persistCurrent(
         queueGPodderAction: Boolean,
         force: Boolean = false,
-        overridePositionMs: Long? = null
+        overridePositionMs: Long? = null,
+        markPlayed: Boolean = false
     ) {
         val guid = currentGuid.value ?: return
         val pos = overridePositionMs ?: mediaController?.currentPosition?.coerceAtLeast(0L) ?: _position.value.positionMs
         val dur = mediaController?.duration?.takeIf { it > 0L } ?: _position.value.durationMs
         val listened = abs(pos - sessionStartMs) >= 1_000L
-        persist(guid, pos, dur, queueGPodderAction && (listened || force))
+        persist(guid, pos, dur, queueGPodderAction && (listened || force), markPlayed)
     }
 
-    private fun persist(guid: String, positionMs: Long, durationMs: Long, queueGPodderAction: Boolean) {
+    private fun persist(
+        guid: String,
+        positionMs: Long,
+        durationMs: Long,
+        queueGPodderAction: Boolean,
+        markPlayed: Boolean = false
+    ) {
         lastSavedPositionMs = positionMs
         val started = sessionStartMs
         scope.launch {
@@ -501,7 +519,8 @@ class PlaybackController(
                 positionMs = positionMs,
                 durationMs = durationMs,
                 startedMs = started,
-                queueGPodderAction = queueGPodderAction
+                queueGPodderAction = queueGPodderAction,
+                markPlayed = markPlayed
             )
         }
     }

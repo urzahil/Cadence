@@ -25,7 +25,14 @@ data class PodcastEntity(
     val link: String = "",
     val lastUpdatedEpochMs: Long = 0L,
     val subscribedAtEpochMs: Long = System.currentTimeMillis(),
-    val isSubscribed: Boolean = true
+    val isSubscribed: Boolean = true,
+    /**
+     * `ETag` / `Last-Modified` of the last fetch that parsed into episodes. Sent back as
+     * `If-None-Match` / `If-Modified-Since` so an unchanged feed costs one small 304 instead
+     * of a full download and re-parse. Null until a feed answers with them.
+     */
+    val etag: String? = null,
+    val lastModified: String? = null
 )
 
 @Entity(
