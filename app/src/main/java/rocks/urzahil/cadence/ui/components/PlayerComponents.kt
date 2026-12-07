@@ -258,8 +258,8 @@ fun ConfirmDialog(
 
 /**
  * Tapping the card calls [onClick] (open details, or toggle selection in selection mode);
- * the round button plays/pauses. [livePosition] is read only when this is the current
- * episode, so position ticks recompose just this card.
+ * the round button plays/pauses. [livePosition] is passed straight to [EpisodeCardProgress]
+ * and never read here, so position ticks recompose that row rather than the whole card.
  */
 @Composable
 fun EpisodeCard(
@@ -410,23 +410,12 @@ fun EpisodeCard(
                 }
             }
 
-            val position = if (isCurrentEpisode && livePosition != null) {
-                val live = livePosition.value
-                PlaybackPosition(
-                    positionMs = live.positionMs,
-                    durationMs = live.durationMs.takeIf { it > 0L } ?: episode.durationMs
-                )
-            } else {
-                PlaybackPosition(episode.positionMs, episode.durationMs)
-            }
-            if (position.positionMs > 0 && position.durationMs > 0 && !episode.isPlayed) {
-                Spacer(Modifier.height(6.dp))
-                EpisodeProgress(
-                    position = position,
-                    animate = isCurrentEpisode && isPlaying,
-                    showRemainingTime = showRemainingTime
-                )
-            }
+            EpisodeCardProgress(
+                episode = episode,
+                livePosition = livePosition.takeIf { isCurrentEpisode },
+                isPlaying = isCurrentEpisode && isPlaying,
+                showRemainingTime = showRemainingTime
+            )
 
             Spacer(Modifier.height(6.dp))
             Row(
@@ -452,6 +441,40 @@ fun EpisodeCard(
                 }
             }
         }
+    }
+}
+
+/**
+ * The card's progress row, shown only once there is progress to show.
+ *
+ * [livePosition] is read here and nowhere else. A `Column` content lambda is inline, so it is
+ * not a recomposition scope of its own: reading the position in the card's own body restarted
+ * the whole card — artwork, text, chips and all — on every tick of the position, twice a
+ * second, for the episode being played. Reading it inside this function restarts only this row.
+ */
+@Composable
+private fun EpisodeCardProgress(
+    episode: EpisodeEntity,
+    livePosition: State<PlaybackPosition>?,
+    isPlaying: Boolean,
+    showRemainingTime: Boolean
+) {
+    val position = if (livePosition != null) {
+        val live = livePosition.value
+        PlaybackPosition(
+            positionMs = live.positionMs,
+            durationMs = live.durationMs.takeIf { it > 0L } ?: episode.durationMs
+        )
+    } else {
+        PlaybackPosition(episode.positionMs, episode.durationMs)
+    }
+    if (position.positionMs > 0 && position.durationMs > 0 && !episode.isPlayed) {
+        Spacer(Modifier.height(6.dp))
+        EpisodeProgress(
+            position = position,
+            animate = isPlaying,
+            showRemainingTime = showRemainingTime
+        )
     }
 }
 

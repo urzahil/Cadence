@@ -242,8 +242,38 @@ class PodcastRepositoryTest {
         repository.unsubscribeFromFeed(feedUrl)
 
         assertFalse(audioFile.exists())
-        assertEquals(DownloadState.NONE, database.episodeDao().getEpisode(ep1)!!.downloadState)
         assertTrue(database.podcastDao().getSubscribedPodcasts().isEmpty())
+    }
+
+    // The show's own row stays (unsubscribed), so the detail screen can offer it again; its
+    // episodes go, rather than sitting in the database for the life of the install.
+    @Test
+    fun unsubscribeRemovesTheShowsEpisodes() = runBlocking {
+        serveFeed("/feed.xml", "Show", twoEpisodes)
+        val feedUrl = url("/feed.xml")
+        repository.subscribeToFeed(feedUrl)
+        assertEquals(2, database.episodeDao().getEpisodesForFeed(feedUrl).size)
+
+        repository.unsubscribeFromFeed(feedUrl)
+
+        assertTrue(database.episodeDao().getEpisodesForFeed(feedUrl).isEmpty())
+        assertFalse(database.podcastDao().getPodcast(feedUrl)!!.isSubscribed)
+    }
+
+    // Re-subscribing re-reads the feed, so the show comes back; its old progress does not.
+    @Test
+    fun resubscribingStartsTheShowFresh() = runBlocking {
+        serveFeed("/feed.xml", "Show", twoEpisodes)
+        val feedUrl = url("/feed.xml")
+        repository.subscribeToFeed(feedUrl)
+        val ep1 = episodeKey(feedUrl, "ep-1")
+        repository.recordPlaybackProgress(ep1, 300_000, 3_600_000, 0, queueGPodderAction = false)
+        repository.unsubscribeFromFeed(feedUrl)
+
+        repository.subscribeToFeed(feedUrl)
+
+        assertEquals(2, database.episodeDao().getEpisodesForFeed(feedUrl).size)
+        assertEquals(0L, database.episodeDao().getEpisode(ep1)!!.positionMs)
     }
 
     @Test
@@ -514,18 +544,17 @@ class PodcastRepositoryTest {
         assertTrue(repository.getUpNext().none { it.episode.guid == ep })
     }
 
-    // Regression: the lookup was a bare audioUrl match with LIMIT 1, so an action could land on
-    // a leftover row from an unsubscribed show instead of the live one.
+    // Regression: the lookup was a bare audioUrl match with LIMIT 1, so an action for an
+    // episode two shows both publish could land on whichever row was inserted first.
     @Test
     fun episodeActionPrefersTheFeedTheActionNames() = runBlocking {
         val shared = "/shared.mp3"
         val item = listOf(TestFeeds.Item(guid = "ep", title = "Ep", audioPath = shared))
-        serveFeed("/old.xml", "Old host", item)
-        serveFeed("/new.xml", "New host", item)
+        serveFeed("/old.xml", "First show", item)
+        serveFeed("/new.xml", "Second show", item)
         val oldUrl = url("/old.xml")
         val newUrl = url("/new.xml")
         repository.subscribeToFeed(oldUrl)
-        repository.unsubscribeFromFeed(oldUrl, queueGPodderChange = false)
         repository.subscribeToFeed(newUrl)
         prefs.saveGPodderCredentials(url("/"), "user", "secret", "phone-1")
         serveGPodder(episodeActions = {

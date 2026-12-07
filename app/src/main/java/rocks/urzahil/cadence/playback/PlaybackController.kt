@@ -72,6 +72,9 @@ class PlaybackController(
     /** The in-flight [startEpisode]; see [playEpisode]. */
     private var startEpisodeJob: Job? = null
 
+    /** The last progress save; see [awaitPendingSave]. */
+    private var persistJob: Job? = null
+
     private val _state = MutableStateFlow(PlaybackUiState())
     val state: StateFlow<PlaybackUiState> = _state.asStateFlow()
 
@@ -258,8 +261,9 @@ class PlaybackController(
 
     /**
      * The download of the offline episode being played was deleted (by the user, "Clear all
-     * downloads", unsubscribing or the played-download cleanup). Carry on from the same
-     * position over the network instead of reading a file that is gone.
+     * downloads" or the played-download cleanup). Carry on from the same position over the
+     * network instead of reading a file that is gone. Unsubscribing doesn't come here:
+     * the show's episodes go with it, so playback is stopped first.
      */
     private fun switchToStream(item: EpisodeWithPodcast) {
         _state.update { it.copy(isOfflinePlayback = false) }
@@ -413,6 +417,15 @@ class PlaybackController(
         seekTo((controller.currentPosition + seconds * 1000L).coerceAtMost(maxDuration))
     }
 
+    /**
+     * Waits for the last progress save started by this controller to reach the database. For a
+     * caller that is about to delete the episode's row (unsubscribing) and wants the position
+     * and the gPodder action saved first: saves are otherwise fire-and-forget.
+     */
+    suspend fun awaitPendingSave() {
+        persistJob?.join()
+    }
+
     fun stopAndClear() {
         stopPositionTicker()
         persistCurrent(queueGPodderAction = true)
@@ -534,7 +547,7 @@ class PlaybackController(
     ) {
         lastSavedPositionMs = positionMs
         val started = sessionStartMs
-        scope.launch {
+        persistJob = scope.launch {
             repository.recordPlaybackProgress(
                 guid = guid,
                 positionMs = positionMs,

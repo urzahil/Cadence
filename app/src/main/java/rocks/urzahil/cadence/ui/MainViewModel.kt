@@ -302,6 +302,12 @@ class MainViewModel(
 
     fun unsubscribeFromFeed(feedUrl: String, onDone: () -> Unit = {}) {
         viewModelScope.launch {
+            // Unsubscribing deletes the show's episodes, so stop first: that saves the position
+            // while the row is still there, and leaves nothing playing that has no episode.
+            if (playbackState.value.currentEpisode?.episode?.podcastFeedUrl == feedUrl) {
+                playbackController.stopAndClear()
+                playbackController.awaitPendingSave()
+            }
             // Unguarded, a failure here (deleting a download, writing the row) reached
             // viewModelScope uncaught and took the app down.
             runCatchingCancellable { repository.unsubscribeFromFeed(feedUrl) }

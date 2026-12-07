@@ -149,7 +149,15 @@ class PodcastRepository(
         withContext(ioDispatcher) {
             // Includes in-progress downloads, so they don't finish after the show is gone.
             episodeDao.getEpisodesWithDownloads(feedUrl).forEach { downloadManager.deleteDownload(it) }
-            podcastDao.markUnsubscribed(feedUrl)
+            // The podcast row stays, with isSubscribed = 0: the detail screen reads it to offer
+            // subscribing again, and a gPodder URL rewrite merges against it. Its episodes go,
+            // so an unsubscribed show stops costing a row per episode for good. Unsubscribing
+            // first means an interrupted delete leaves stale rows rather than a subscribed show
+            // with no episodes, which the next refresh would re-insert with its progress lost.
+            database.withTransaction {
+                podcastDao.markUnsubscribed(feedUrl)
+                episodeDao.deleteEpisodesForFeed(feedUrl)
+            }
             if (queueGPodderChange && isGPodderConfigured()) {
                 pendingActionDao.upsertSubscriptionChange(
                     PendingSubscriptionChangeEntity(feedUrl = feedUrl, isAdd = false)

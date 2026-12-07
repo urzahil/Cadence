@@ -113,8 +113,8 @@ interface EpisodeDao {
 
     /**
      * gPodder identifies an episode by its audio URL alone, which is not unique in the
-     * database: unsubscribing keeps a show's episodes, and a show that moved hosts leaves its
-     * old rows behind. Callers try the feed the action names first, then fall back to
+     * database: a show that moved hosts leaves its old rows behind, and two shows can publish
+     * the same file. Callers try the feed the action names first, then fall back to
      * [getSubscribedEpisodeByAudioUrl], so an action can never land on a dead row while the
      * live one sits in a subscribed show.
      */
@@ -140,6 +140,10 @@ interface EpisodeDao {
 
     @Query("DELETE FROM episodes WHERE guid = :guid")
     suspend fun deleteEpisode(guid: String)
+
+    /** Drops a show's whole episode list; used when unsubscribing. */
+    @Query("DELETE FROM episodes WHERE podcastFeedUrl = :feedUrl")
+    suspend fun deleteEpisodesForFeed(feedUrl: String)
 
     @Query("SELECT * FROM episodes WHERE podcastFeedUrl = :feedUrl")
     suspend fun getEpisodesForFeed(feedUrl: String): List<EpisodeEntity>
