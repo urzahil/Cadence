@@ -31,4 +31,31 @@ class OpmlManagerTest {
         assertEquals("Show One", parsed[0].title)
         assertEquals("https://example.com/two.xml", parsed[1].feedUrl)
     }
+
+    // Regression: only xmlUrl and xmlurl were recognised, so xmlURL exports came in empty.
+    @Test
+    fun readsTheFeedAttributeWhateverItsCase() {
+        val opml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <opml version="2.0">
+              <body>
+                <outline type="rss" text="Lower" xmlurl="https://example.com/lower.xml" />
+                <outline type="rss" TEXT="Upper" xmlURL="https://example.com/upper.xml" />
+                <outline type="rss" Text="Mixed" XmlUrl="https://example.com/mixed.xml" />
+              </body>
+            </opml>
+        """.trimIndent()
+
+        val parsed = OpmlManager.parse(opml.byteInputStream())
+
+        assertEquals(
+            listOf(
+                "https://example.com/lower.xml",
+                "https://example.com/upper.xml",
+                "https://example.com/mixed.xml"
+            ),
+            parsed.map { it.feedUrl }
+        )
+        assertEquals(listOf("Lower", "Upper", "Mixed"), parsed.map { it.title })
+    }
 }
