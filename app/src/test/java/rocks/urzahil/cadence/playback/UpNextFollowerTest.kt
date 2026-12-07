@@ -52,4 +52,49 @@ class UpNextFollowerTest {
         assertEquals("c", UpNextFollower.resolveNext(null, "b", listOf("a", "b", "c")))
         assertNull(UpNextFollower.resolveNext(null, "b", emptyList()))
     }
+
+    // tail() is what goes into the player's queue, so the lock screen's Next button steps
+    // through the same episodes, in the same order, that auto-play would have reached.
+
+    @Test
+    fun theQueueIsTheRestOfUpNext() {
+        val follower = UpNextFollower.update(null, "b", listOf("a", "b", "c", "d"))
+        assertEquals(listOf("c", "d"), UpNextFollower.tail(follower, "b", listOf("a", "b", "c", "d")))
+    }
+
+    @Test
+    fun nothingIsQueuedBehindTheLastEpisode() {
+        var follower = UpNextFollower.update(null, "c", listOf("a", "b", "c"))
+        assertEquals(emptyList<String>(), UpNextFollower.tail(follower, "c", listOf("a", "b", "c")))
+        // Played and gone from Up Next: still nothing behind it, rather than back to the top.
+        follower = UpNextFollower.update(follower, "c", listOf("a", "b"))
+        assertEquals(emptyList<String>(), UpNextFollower.tail(follower, "c", listOf("a", "b")))
+    }
+
+    @Test
+    fun theQueueKeepsItsPlaceAfterTheEpisodeLeavesUpNext() {
+        var follower = UpNextFollower.update(null, "b", listOf("a", "b", "c", "d"))
+        follower = UpNextFollower.update(follower, "b", listOf("a", "c", "d"))
+        assertEquals(listOf("c", "d"), UpNextFollower.tail(follower, "b", listOf("a", "c", "d")))
+    }
+
+    @Test
+    fun ifTheFollowingEpisodeWasRemovedWhatIsLeftOfUpNextIsQueued() {
+        var follower = UpNextFollower.update(null, "b", listOf("a", "b", "c", "d"))
+        follower = UpNextFollower.update(follower, "b", listOf("a", "d"))
+        assertEquals(listOf("a", "d"), UpNextFollower.tail(follower, "b", listOf("a", "d")))
+    }
+
+    @Test
+    fun anEpisodeFromOutsideUpNextQueuesAllOfIt() {
+        val follower = UpNextFollower.update(null, "x", listOf("a", "b"))
+        assertEquals(listOf("a", "b"), UpNextFollower.tail(follower, "x", listOf("a", "b")))
+    }
+
+    @Test
+    fun reorderingUpNextReordersTheQueue() {
+        var follower = UpNextFollower.update(null, "a", listOf("a", "b", "c"))
+        follower = UpNextFollower.update(follower, "a", listOf("a", "c", "b"))
+        assertEquals(listOf("c", "b"), UpNextFollower.tail(follower, "a", listOf("a", "c", "b")))
+    }
 }

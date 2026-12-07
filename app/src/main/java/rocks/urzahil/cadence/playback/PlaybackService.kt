@@ -100,6 +100,11 @@ class PlaybackService : MediaSessionService() {
                 val forwardChanged = forward != seekForwardMs
                 seekBackMs = back
                 seekForwardMs = forward
+                // The controller queues Up Next behind the episode playing, whatever this
+                // setting says, so the lock screen's Next button always has somewhere to go.
+                // With auto-play off the player stops at the end of each episode instead of
+                // running into the next; pressing play moves on.
+                exoPlayer.setPauseAtEndOfMediaItems(!prefs.autoPlayNext)
                 // Collected on the main thread, which is the player's application thread.
                 playerListeners.toList().forEach { listener ->
                     if (backChanged) listener.onSeekBackIncrementChanged(back)

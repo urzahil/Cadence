@@ -7,11 +7,11 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import rocks.urzahil.cadence.data.local.DownloadState
 import rocks.urzahil.cadence.data.local.EpisodeWithPodcast
-import rocks.urzahil.cadence.data.preferences.PlaybackPreferences
 import rocks.urzahil.cadence.data.preferences.SyncPreferences
 import rocks.urzahil.cadence.data.repository.PodcastRepository
 import kotlinx.coroutines.CoroutineScope
@@ -29,8 +29,6 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
@@ -72,6 +70,12 @@ class PlaybackController(
     /** The in-flight [startEpisode]; see [playEpisode]. */
     private var startEpisodeJob: Job? = null
 
+    /** The in-flight [adoptQueueItem]; a user-started episode supersedes it. */
+    private var adoptJob: Job? = null
+
+    /** The episode [adoptQueueItem] is still restoring the position of; see [persistCurrent]. */
+    private var adoptingGuid: String? = null
+
     /** The last progress save; see [awaitPendingSave]. */
     private var persistJob: Job? = null
 
@@ -96,11 +100,8 @@ class PlaybackController(
     /** Position where the current listening session started (gPodder `started`). */
     private var sessionStartMs = 0L
 
-    /** The "play next episode automatically" setting, kept current. */
-    private var autoPlayNext = PlaybackPreferences().autoPlayNext
-
-    /** Up Next as last seen while an episode plays (guids, first to last), for auto-play. */
-    private var upNextGuids: List<String> = emptyList()
+    /** Up Next as last seen while an episode plays, first to last; the player's queue follows it. */
+    private var upNext: List<EpisodeWithPodcast> = emptyList()
 
     /** What follows the current episode in Up Next; see [UpNextFollower]. */
     private var follower: UpNextFollower? = null
@@ -122,10 +123,10 @@ class PlaybackController(
             _state.update { it.copy(isBuffering = playbackState == Player.STATE_BUFFERING) }
             _position.update { it.copy(durationMs = duration) }
             if (playbackState == Player.STATE_ENDED) {
-                // The player reached the end of the file, so the episode is played however the
-                // position compares with the duration the feed or the header claims.
+                // The end of the queue, or the end of one episode with auto-play off, which the
+                // service turns into a pause between items. Either way this episode is played,
+                // however its position compares with the duration the feed claims.
                 persistCurrent(queueGPodderAction = true, force = true, markPlayed = true)
-                playNextAfterEnded()
             }
         }
 
@@ -135,13 +136,38 @@ class PlaybackController(
             _errors.tryEmit(describePlaybackError(error))
         }
 
-        // Seeks from the notification, lock screen or a headset while paused don't run the
-        // ticker, so keep the shown and saved position in step here.
+        /**
+         * Moving to another episode in the queue, or seeking inside the one playing.
+         *
+         * The outgoing episode is saved here because [oldPosition] is the only place its
+         * position survives: by the time [onMediaItemTransition] runs, the player and the
+         * ticker have both moved to the new item.
+         */
+        // PositionInfo.mediaItem is @UnstableApi. Spelled out rather than imported: the file
+        // uses kotlin.OptIn for the coroutines markers, and the two can't share the name.
+        @androidx.annotation.OptIn(UnstableApi::class)
         override fun onPositionDiscontinuity(
             oldPosition: Player.PositionInfo,
             newPosition: Player.PositionInfo,
             reason: Int
         ) {
+            if (oldPosition.mediaItemIndex != newPosition.mediaItemIndex) {
+                val leaving = oldPosition.mediaItem?.mediaId ?: return
+                // Only an episode that ran out is played. Pressing Next partway through is not.
+                val ranOut = reason == Player.DISCONTINUITY_REASON_AUTO_TRANSITION
+                persist(
+                    guid = leaving,
+                    positionMs = oldPosition.positionMs.coerceAtLeast(0L),
+                    // Not the live duration: that already belongs to the episode now playing.
+                    // Zero keeps the one the outgoing episode's own row holds.
+                    durationMs = 0L,
+                    queueGPodderAction = true,
+                    markPlayed = ranOut
+                )
+                return
+            }
+            // Seeks from the notification, lock screen or a headset while paused don't run the
+            // ticker, so keep the shown and saved position in step here.
             if (reason != Player.DISCONTINUITY_REASON_SEEK) return
             val pos = newPosition.positionMs.coerceAtLeast(0L)
             _position.update { it.copy(positionMs = pos) }
@@ -149,6 +175,19 @@ class PlaybackController(
                 persistCurrent(queueGPodderAction = false, overridePositionMs = pos)
                 sessionStartMs = pos
             }
+        }
+
+        /**
+         * The player moved to another episode in the queue: Next or Previous, or one episode
+         * running into the following one. [onPositionDiscontinuity] has saved the outgoing
+         * episode; this picks the new one up.
+         */
+        override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+            // Our own setMediaItems: startEpisode has already set everything up.
+            if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED) return
+            val guid = mediaItem?.mediaId ?: return
+            if (guid == currentGuid.value) return
+            adoptQueueItem(guid)
         }
     }
 
@@ -164,7 +203,7 @@ class PlaybackController(
 
     init {
         observeCurrentEpisode()
-        observeUpNextForAutoPlay()
+        observeUpNextForQueue()
         scope.launch {
             val savedSpeed = repository.syncPreferences.getPlaybackPreferences().playbackSpeed
             if (_state.value.currentEpisode == null) {
@@ -207,55 +246,110 @@ class PlaybackController(
     }
 
     /**
-     * Keeps [follower] up to date while an episode is loaded and auto-play is on. Up Next is
-     * only watched then, so an idle player doesn't re-run the query on every database change.
+     * Keeps [upNext] and the player's queue in step while an episode is loaded. Up Next is only
+     * watched then, so an idle player doesn't re-run the query on every database change.
      */
     @OptIn(ExperimentalCoroutinesApi::class)
-    private fun observeUpNextForAutoPlay() {
+    private fun observeUpNextForQueue() {
         scope.launch {
-            repository.syncPreferences.playbackPreferences
-                .map { it.autoPlayNext }
-                .distinctUntilChanged()
-                .collect { autoPlayNext = it }
-        }
-        scope.launch {
-            combine(currentGuid, repository.syncPreferences.playbackPreferences.map { it.autoPlayNext }) { guid, enabled ->
-                guid.takeIf { enabled }
-            }
-                .distinctUntilChanged()
+            currentGuid
                 .flatMapLatest { guid ->
-                    if (guid == null) {
-                        emptyFlow()
-                    } else {
-                        repository.observeUpNext().map { list -> guid to list.map { it.episode.guid } }
-                    }
+                    if (guid == null) emptyFlow() else repository.observeUpNext().map { guid to it }
                 }
-                .collect { (guid, guids) ->
+                .collect { (guid, list) ->
                     // A late emission for an episode that is no longer current must not win.
                     if (guid != currentGuid.value) return@collect
-                    upNextGuids = guids
-                    follower = UpNextFollower.update(follower, guid, guids)
+                    upNext = list
+                    follower = UpNextFollower.update(follower, guid, list.map { it.episode.guid })
+                    syncQueueTail(guid)
                 }
         }
     }
 
     /**
-     * Called when the current episode played to its end: with auto-play on, starts the episode
-     * after it in Up Next. The service stays in the foreground for a while after playback ends,
-     * so starting the next item from here works with the screen off too.
+     * Episodes queued behind [guid] in the player, so Next on the lock screen, in the
+     * notification and on headphones steps through Up Next instead of being hidden: the system
+     * only draws that button when the player's own timeline has something after the current item.
      */
-    private fun playNextAfterEnded() {
-        if (!autoPlayNext) return
-        val endedGuid = currentGuid.value ?: return
-        val nextGuid = UpNextFollower.resolveNext(follower, endedGuid, upNextGuids) ?: return
-        // Tracked like a tap, so a tap landing now cancels this instead of racing it.
-        startEpisodeJob?.cancel()
-        startEpisodeJob = scope.launch {
-            val next = repository.getEpisodeWithPodcast(nextGuid) ?: return@launch
-            // Something else was started (or playback stopped) in the meantime: leave it alone.
-            if (currentGuid.value != endedGuid) return@launch
-            if (mediaController?.playbackState != Player.STATE_ENDED) return@launch
-            startEpisode(next, saveOutgoing = false)
+    private fun queueItemsAfter(guid: String): List<MediaItem> {
+        val byGuid = upNext.associateBy { it.episode.guid }
+        return UpNextFollower.tail(follower, guid, upNext.map { it.episode.guid })
+            .asSequence()
+            .mapNotNull { byGuid[it] }
+            .filter { it.episode.audioUrl.isNotBlank() || it.episode.localFilePath != null }
+            .take(MAX_QUEUED_EPISODES)
+            .map(::buildMediaItem)
+            .toList()
+    }
+
+    /**
+     * Rewrites what is queued behind the playing episode after Up Next was reordered, an episode
+     * was marked played, or a download finished — which changes the URI its item would play.
+     * Only items after the current one are touched, so playback itself is undisturbed, and
+     * episodes already finished stay in front of it for Previous to step back through.
+     */
+    private fun syncQueueTail(guid: String) {
+        val controller = mediaController ?: return
+        val index = controller.currentMediaItemIndex
+        if (index < 0 || index >= controller.mediaItemCount) return
+        // The player has moved on and the transition is still being handled; that will sync.
+        if (controller.getMediaItemAt(index).mediaId != guid) return
+        val from = index + 1
+        val existing = (from until controller.mediaItemCount).map { controller.getMediaItemAt(it) }
+        val desired = queueItemsAfter(guid)
+        val unchanged = existing.size == desired.size &&
+            existing.zip(desired).all { (old, new) ->
+                old.mediaId == new.mediaId &&
+                    old.localConfiguration?.uri == new.localConfiguration?.uri
+            }
+        if (unchanged) return
+        if (existing.isNotEmpty()) controller.removeMediaItems(from, controller.mediaItemCount)
+        if (desired.isNotEmpty()) controller.addMediaItems(from, desired)
+    }
+
+    /**
+     * The player moved to [guid] by itself or at the user's press. Makes it the current episode
+     * and resumes it where it was left: a queued item always starts at zero, because a start
+     * position can only be given for the item a playlist starts on.
+     */
+    private fun adoptQueueItem(guid: String) {
+        currentGuid.value = guid
+        // Held until the position is back, so the ticker — which is reading the new item at
+        // around zero while the old episode's mark is still in lastSavedPositionMs — can't
+        // save that zero over the position this episode was left at.
+        adoptingGuid = guid
+        adoptJob?.cancel()
+        adoptJob = scope.launch {
+            try {
+                var fresh = repository.getEpisodeWithPodcast(guid) ?: return@launch
+                if (currentGuid.value != guid) return@launch
+                if (fresh.episode.isPlayed) {
+                    // Listening again: unplayed, so progress shows and is kept while it plays.
+                    // setPlayed also zeroes the position, so stepping back to a finished episode
+                    // restarts it instead of resuming at its own end and falling straight through.
+                    repository.setEpisodePlayed(guid, isPlayed = false)
+                    fresh = repository.getEpisodeWithPodcast(guid) ?: fresh
+                    if (currentGuid.value != guid) return@launch
+                }
+                val controller = mediaController
+                val resumePosition = if (fresh.episode.isPlayed) 0L else fresh.episode.positionMs
+                lastSavedPositionMs = resumePosition
+                sessionStartMs = resumePosition
+                _state.update {
+                    it.copy(
+                        currentEpisode = fresh,
+                        isOfflinePlayback = controller?.currentMediaItem?.localConfiguration?.uri?.scheme == "file"
+                    )
+                }
+                _position.value = PlaybackPosition(resumePosition, fresh.episode.durationMs)
+                if (resumePosition > 0L && controller?.currentMediaItem?.mediaId == guid) {
+                    controller.seekTo(resumePosition)
+                }
+                syncQueueTail(guid)
+            } finally {
+                // Also on cancellation: a held flag would silence every later save.
+                if (adoptingGuid == guid) adoptingGuid = null
+            }
         }
     }
 
@@ -281,7 +375,10 @@ class PlaybackController(
         sessionStartMs = position
         lastSavedPositionMs = position
         val streamItem = current.buildUpon().setUri(Uri.parse(item.episode.audioUrl)).build()
-        controller.setMediaItem(streamItem, position)
+        // The queue is rebuilt around the new item. Episodes already finished, in front of the
+        // current one, are dropped: this runs when a download disappears mid-episode, rarely
+        // enough that losing what Previous could step back to doesn't matter.
+        controller.setMediaItems(listOf(streamItem) + queueItemsAfter(item.episode.guid), 0, position)
         controller.prepare()
         controller.playWhenReady = wasPlaying
         _state.update { it.copy(isBuffering = wasPlaying) }
@@ -318,6 +415,7 @@ class PlaybackController(
         // taps could finish out of order and leave the first-tapped episode playing. The
         // latest request wins: cancel whichever one is still on its way.
         startEpisodeJob?.cancel()
+        adoptJob?.cancel()
         startEpisodeJob = scope.launch { startEpisode(item, saveOutgoing = true) }
     }
 
@@ -346,26 +444,8 @@ class PlaybackController(
             fresh = repository.getEpisodeWithPodcast(fresh.episode.guid) ?: fresh
         }
         val episode = fresh.episode
-        val localFile = episode.localFilePath?.let { File(it) }
-        val useLocal = episode.downloadState == DownloadState.DOWNLOADED && localFile?.exists() == true
-        val mediaUri = if (useLocal) Uri.fromFile(localFile) else Uri.parse(episode.audioUrl)
-
-        val artworkUri = episode.artworkUrl.ifBlank { fresh.podcast.artworkUrl }
-            .takeIf { it.isNotBlank() }
-            ?.let { Uri.parse(it) }
-
-        val metadata = MediaMetadata.Builder()
-            .setTitle(episode.title)
-            .setArtist(fresh.podcast.title)
-            .setAlbumTitle(fresh.podcast.title)
-            .apply { if (artworkUri != null) setArtworkUri(artworkUri) }
-            .build()
-
-        val mediaItem = MediaItem.Builder()
-            .setMediaId(episode.guid)
-            .setUri(mediaUri)
-            .setMediaMetadata(metadata)
-            .build()
+        val mediaItem = buildMediaItem(fresh)
+        val useLocal = mediaItem.localConfiguration?.uri?.scheme == "file"
 
         val resumePosition = if (episode.isPlayed) 0L else episode.positionMs
         lastSavedPositionMs = resumePosition
@@ -381,10 +461,38 @@ class PlaybackController(
         }
         _position.value = PlaybackPosition(positionMs = resumePosition, durationMs = episode.durationMs)
 
-        controller.setMediaItem(mediaItem, resumePosition)
+        // Up Next goes in behind it, so Next works. When nothing has been collected yet (the
+        // first play after a cold start) the queue is just this episode; the Up Next collector
+        // fills the rest in as soon as it emits for this guid.
+        controller.setMediaItems(listOf(mediaItem) + queueItemsAfter(episode.guid), 0, resumePosition)
         controller.setPlaybackSpeed(_state.value.playbackSpeed)
         controller.prepare()
         controller.play()
+    }
+
+    /** The player's item for [item]: the downloaded file when there is one, else the stream. */
+    private fun buildMediaItem(item: EpisodeWithPodcast): MediaItem {
+        val episode = item.episode
+        val localFile = episode.localFilePath?.let { File(it) }
+        val useLocal = episode.downloadState == DownloadState.DOWNLOADED && localFile?.exists() == true
+        val mediaUri = if (useLocal) Uri.fromFile(localFile) else Uri.parse(episode.audioUrl)
+
+        val artworkUri = episode.artworkUrl.ifBlank { item.podcast.artworkUrl }
+            .takeIf { it.isNotBlank() }
+            ?.let { Uri.parse(it) }
+
+        val metadata = MediaMetadata.Builder()
+            .setTitle(episode.title)
+            .setArtist(item.podcast.title)
+            .setAlbumTitle(item.podcast.title)
+            .apply { if (artworkUri != null) setArtworkUri(artworkUri) }
+            .build()
+
+        return MediaItem.Builder()
+            .setMediaId(episode.guid)
+            .setUri(mediaUri)
+            .setMediaMetadata(metadata)
+            .build()
     }
 
     fun togglePlayPause() {
@@ -532,6 +640,9 @@ class PlaybackController(
         markPlayed: Boolean = false
     ) {
         val guid = currentGuid.value ?: return
+        // The player has moved to this episode but its saved position is not back yet: saving
+        // now would write the new item's zero over it.
+        if (guid == adoptingGuid) return
         val pos = overridePositionMs ?: mediaController?.currentPosition?.coerceAtLeast(0L) ?: _position.value.positionMs
         val dur = mediaController?.duration?.takeIf { it > 0L } ?: _position.value.durationMs
         val listened = abs(pos - sessionStartMs) >= 1_000L
@@ -545,7 +656,9 @@ class PlaybackController(
         queueGPodderAction: Boolean,
         markPlayed: Boolean = false
     ) {
-        lastSavedPositionMs = positionMs
+        // Only for the episode playing: a save for one being left behind must not move the
+        // mark the ticker measures the next save against.
+        if (guid == currentGuid.value) lastSavedPositionMs = positionMs
         val started = sessionStartMs
         persistJob = scope.launch {
             repository.recordPlaybackProgress(
@@ -557,5 +670,14 @@ class PlaybackController(
                 markPlayed = markPlayed
             )
         }
+    }
+
+    private companion object {
+        /**
+         * How many episodes to queue behind the one playing. Up Next can hold every unplayed
+         * episode of every subscribed show, the player keeps the whole list in memory, and
+         * nobody steps forward through more than a handful.
+         */
+        const val MAX_QUEUED_EPISODES = 50
     }
 }
