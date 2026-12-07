@@ -302,9 +302,12 @@ class RssFeedParser {
     /**
      * Takes [url] as the episode's audio unless something better is already set. An item may
      * carry several enclosures (an audio file and a video version, say) and the last one used
-     * to win, which left video playing where audio was available. An `audio/*` — or simply
-     * not-`video/*` — enclosure beats a `video/*` one whatever order they come in; between two
-     * of the same kind, the first still wins.
+     * to win, which left video playing where audio was available. An enclosure whose declared
+     * type is not a video one beats a video enclosure whatever order the two come in; between
+     * two of the same kind, the first still wins.
+     *
+     * (Written without the usual `type/subtype` wildcards on purpose: a slash-star inside a
+     * comment opens a nested block comment in Kotlin, and swallows the rest of the file.)
      */
     private fun ItemData.preferAudioEnclosure(url: String, type: String) {
         val isAudio = !isVideoType(type)
