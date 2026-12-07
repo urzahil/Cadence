@@ -55,7 +55,9 @@ data class PlaybackPreferences(
     val autoDeletePlayedDownloads: Boolean = false,
     val autoDeletePlayedHours: Int = 24,
     /** When an episode ends, start the one after it in Up Next. */
-    val autoPlayNext: Boolean = true
+    val autoPlayNext: Boolean = true,
+    /** Show the time left instead of the full length on the right of a progress bar. */
+    val showRemainingTime: Boolean = false
 )
 
 /** The once-a-day background refresh of feeds and gPodder. */
@@ -102,6 +104,7 @@ class SyncPreferences(
         val AUTO_DELETE_PLAYED_DOWNLOADS = booleanPreferencesKey("auto_delete_played_downloads")
         val AUTO_DELETE_PLAYED_HOURS = intPreferencesKey("auto_delete_played_hours")
         val AUTO_PLAY_NEXT = booleanPreferencesKey("auto_play_next")
+        val SHOW_REMAINING_TIME = booleanPreferencesKey("show_remaining_time")
         val PODCAST_LIST_LAYOUT = stringPreferencesKey("podcast_list_layout")
         val DAILY_REFRESH_ENABLED = booleanPreferencesKey("daily_refresh_enabled")
         val DAILY_REFRESH_HOUR = intPreferencesKey("daily_refresh_hour")
@@ -148,7 +151,8 @@ class SyncPreferences(
             autoDownloadUnmeteredOnly = prefs[Keys.AUTO_DOWNLOAD_WIFI_ONLY] ?: true,
             autoDeletePlayedDownloads = prefs[Keys.AUTO_DELETE_PLAYED_DOWNLOADS] ?: false,
             autoDeletePlayedHours = prefs[Keys.AUTO_DELETE_PLAYED_HOURS] ?: 24,
-            autoPlayNext = prefs[Keys.AUTO_PLAY_NEXT] ?: true
+            autoPlayNext = prefs[Keys.AUTO_PLAY_NEXT] ?: true,
+            showRemainingTime = prefs[Keys.SHOW_REMAINING_TIME] ?: false
         )
     }
 
@@ -297,6 +301,12 @@ class SyncPreferences(
     suspend fun setAutoPlayNext(enabled: Boolean) {
         dataStore.edit { prefs ->
             prefs[Keys.AUTO_PLAY_NEXT] = enabled
+        }
+    }
+
+    suspend fun setShowRemainingTime(enabled: Boolean) {
+        dataStore.edit { prefs ->
+            prefs[Keys.SHOW_REMAINING_TIME] = enabled
         }
     }
 

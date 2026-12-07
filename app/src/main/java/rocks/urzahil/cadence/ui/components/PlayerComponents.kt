@@ -273,6 +273,8 @@ fun EpisodeCard(
     onDeleteDownloadClick: () -> Unit,
     onTogglePlayedClick: () -> Unit,
     modifier: Modifier = Modifier,
+    /** Show the time left instead of the episode's full length on the right of the progress bar. */
+    showRemainingTime: Boolean = false,
     isSelected: Boolean = false,
     inSelectionMode: Boolean = false,
     onLongClick: (() -> Unit)? = null,
@@ -420,7 +422,8 @@ fun EpisodeCard(
                 Spacer(Modifier.height(6.dp))
                 EpisodeProgress(
                     position = position,
-                    animate = isCurrentEpisode && isPlaying
+                    animate = isCurrentEpisode && isPlaying,
+                    showRemainingTime = showRemainingTime
                 )
             }
 
@@ -451,8 +454,17 @@ fun EpisodeCard(
     }
 }
 
+/**
+ * Elapsed time on the left and, on the right, either the episode's full length or the time
+ * left, as [showRemainingTime] says. Both are bare times, like the Now Playing sheet's.
+ */
 @Composable
-fun EpisodeProgress(position: PlaybackPosition, animate: Boolean, modifier: Modifier = Modifier) {
+fun EpisodeProgress(
+    position: PlaybackPosition,
+    animate: Boolean,
+    showRemainingTime: Boolean = false,
+    modifier: Modifier = Modifier
+) {
     val remainingMs = (position.durationMs - position.positionMs).coerceAtLeast(0L)
     Column(modifier = modifier) {
         Row(
@@ -460,15 +472,27 @@ fun EpisodeProgress(position: PlaybackPosition, animate: Boolean, modifier: Modi
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
+            // The times are shown bare; TalkBack still says which is which.
             Text(
-                text = "${FormatUtils.formatDuration(position.positionMs)} played",
+                text = FormatUtils.formatDuration(position.positionMs),
                 style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.primary
+                color = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.semantics {
+                    contentDescription = "${FormatUtils.formatDuration(position.positionMs)} played"
+                }
             )
+            val trailingMs = if (showRemainingTime) remainingMs else position.durationMs
             Text(
-                text = "${FormatUtils.formatDuration(remainingMs)} left",
+                text = FormatUtils.formatDuration(trailingMs),
                 style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.semantics {
+                    contentDescription = if (showRemainingTime) {
+                        "${FormatUtils.formatDuration(trailingMs)} left"
+                    } else {
+                        "${FormatUtils.formatDuration(trailingMs)} long"
+                    }
+                }
             )
         }
         Spacer(Modifier.height(4.dp))
@@ -648,6 +672,7 @@ fun NowPlayingSheet(
     position: State<PlaybackPosition>,
     skipBackwardSec: Int,
     skipForwardSec: Int,
+    showRemainingTime: Boolean,
     onDismiss: () -> Unit,
     onTogglePlayPause: () -> Unit,
     onSeekTo: (Long) -> Unit,
@@ -755,7 +780,10 @@ fun NowPlayingSheet(
                     Text(
                         text = FormatUtils.formatDuration(displayedPositionMs),
                         style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.semantics {
+                            contentDescription = "${FormatUtils.formatDuration(displayedPositionMs)} played"
+                        }
                     )
                     if (!playbackState.isOfflinePlayback) {
                         Text(
@@ -764,10 +792,19 @@ fun NowPlayingSheet(
                             color = MaterialTheme.colorScheme.primary
                         )
                     }
+                    val trailingMs = if (showRemainingTime) {
+                        (durationMs - displayedPositionMs).coerceAtLeast(0L)
+                    } else {
+                        durationMs
+                    }
+                    val trailingText = if (canSeek) FormatUtils.formatDuration(trailingMs) else "--:--"
                     Text(
-                        text = if (canSeek) FormatUtils.formatDuration(durationMs) else "--:--",
+                        text = trailingText,
                         style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.semantics {
+                            contentDescription = if (showRemainingTime) "$trailingText left" else "$trailingText long"
+                        }
                     )
                 }
 

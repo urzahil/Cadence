@@ -87,6 +87,7 @@ fun SettingsScreen(
     onSetSkipBackward: (Int) -> Unit,
     onSetSkipForward: (Int) -> Unit,
     onSetAutoPlayNext: (Boolean) -> Unit,
+    onSetShowRemainingTime: (Boolean) -> Unit,
     onSetAutoDownloadNewEpisodes: (Boolean) -> Unit,
     onSetAutoDownloadUnmeteredOnly: (Boolean) -> Unit,
     onSetAutoDeletePlayedDownloads: (Boolean) -> Unit,
@@ -171,7 +172,7 @@ fun SettingsScreen(
                                 style = MaterialTheme.typography.titleLarge
                             )
                             Text(
-                                text = "Skip intervals and what happens when an episode ends",
+                                text = "Skip intervals, times shown and what happens when an episode ends",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -197,6 +198,13 @@ fun SettingsScreen(
                         subtitle = "When an episode ends, start the one after it in Up Next",
                         checked = playbackPreferences.autoPlayNext,
                         onCheckedChange = onSetAutoPlayNext
+                    )
+
+                    SettingsSwitchRow(
+                        title = "Show time left",
+                        subtitle = "Next to a progress bar, show the time left instead of the episode's full length",
+                        checked = playbackPreferences.showRemainingTime,
+                        onCheckedChange = onSetShowRemainingTime
                     )
                 }
             }
