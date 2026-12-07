@@ -175,6 +175,10 @@ class MainViewModel(
         viewModelScope.launch { repository.syncPreferences.setAutoPlayNext(enabled) }
     }
 
+    fun setShowRemainingTime(enabled: Boolean) {
+        viewModelScope.launch { repository.syncPreferences.setShowRemainingTime(enabled) }
+    }
+
     /**
      * Saves the order the user dragged the shown Up Next episodes into. With a filter on, only
      * part of Up Next is shown: the hidden episodes keep their places around the moved ones.

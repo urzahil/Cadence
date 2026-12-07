@@ -49,6 +49,7 @@ fun EpisodeDetailScreen(
     item: EpisodeWithPodcast?,
     playbackState: PlaybackUiState,
     playbackPosition: State<PlaybackPosition>,
+    showRemainingTime: Boolean,
     onBack: () -> Unit,
     onOpenPodcast: (String) -> Unit,
     onPlayEpisode: (EpisodeWithPodcast) -> Unit,
@@ -136,7 +137,11 @@ fun EpisodeDetailScreen(
                 PlaybackPosition(episode.positionMs, episode.durationMs)
             }
             if (position.positionMs > 0 && position.durationMs > 0 && !episode.isPlayed) {
-                EpisodeProgress(position = position, animate = isPlaying)
+                EpisodeProgress(
+                    position = position,
+                    animate = isPlaying,
+                    showRemainingTime = showRemainingTime
+                )
             }
 
             Row(

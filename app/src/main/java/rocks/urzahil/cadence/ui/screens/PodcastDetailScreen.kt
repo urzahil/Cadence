@@ -60,6 +60,7 @@ fun PodcastDetailScreen(
     episodes: List<EpisodeWithPodcast>,
     playbackState: PlaybackUiState,
     playbackPosition: State<PlaybackPosition>,
+    showRemainingTime: Boolean,
     onBack: () -> Unit,
     onUnsubscribe: () -> Unit,
     onOpenEpisode: (String) -> Unit,
@@ -205,6 +206,7 @@ fun PodcastDetailScreen(
                         isCurrentEpisode = isCurrent,
                         isPlaying = playbackState.isPlaying,
                         livePosition = if (isCurrent) playbackPosition else null,
+                        showRemainingTime = showRemainingTime,
                         isSelected = item.episode.guid in selectedGuids,
                         inSelectionMode = inSelectionMode,
                         onClick = {

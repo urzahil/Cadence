@@ -47,6 +47,18 @@ class SyncPreferencesTest {
     }
 
     @Test
+    fun showRemainingTimeDefaultsToFullLengthAndPersists() = runBlocking {
+        val prefs = testSyncPreferences(tmp.newFolder())
+        assertFalse(prefs.getPlaybackPreferences().showRemainingTime)
+
+        prefs.setShowRemainingTime(true)
+        assertTrue(prefs.getPlaybackPreferences().showRemainingTime)
+
+        prefs.setShowRemainingTime(false)
+        assertFalse(prefs.getPlaybackPreferences().showRemainingTime)
+    }
+
+    @Test
     fun dailyRefreshDefaultsToSevenAmWithoutConditionsAndPersists() = runBlocking {
         val prefs = testSyncPreferences(tmp.newFolder())
         assertEquals(DailyRefreshSettings(true, 7, 0, unmeteredOnly = false, chargingOnly = false), prefs.getDailyRefreshSettings())
