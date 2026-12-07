@@ -7,6 +7,7 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import rocks.urzahil.cadence.data.local.DownloadState
@@ -142,6 +143,9 @@ class PlaybackController(
          * position survives: by the time [onMediaItemTransition] runs, the player and the
          * ticker have both moved to the new item.
          */
+        // PositionInfo.mediaItem is @UnstableApi. Spelled out rather than imported: the file
+        // uses kotlin.OptIn for the coroutines markers, and the two can't share the name.
+        @androidx.annotation.OptIn(UnstableApi::class)
         override fun onPositionDiscontinuity(
             oldPosition: Player.PositionInfo,
             newPosition: Player.PositionInfo,
