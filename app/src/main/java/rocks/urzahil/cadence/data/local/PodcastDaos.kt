@@ -239,7 +239,8 @@ interface EpisodeDao {
         playedAtEpochMs: Long = System.currentTimeMillis()
     )
 
-    @Query("UPDATE episodes SET downloadState = :state, downloadProgress = :progress, localFilePath = :localFilePath, fileSizeBytes = :fileSizeBytes WHERE guid = :guid")
+    /** Also settles any pending auto-download: the episode has been downloaded, or tried. */
+    @Query("UPDATE episodes SET downloadState = :state, downloadProgress = :progress, localFilePath = :localFilePath, fileSizeBytes = :fileSizeBytes, autoDownloadPending = 0 WHERE guid = :guid")
     suspend fun updateDownloadState(
         guid: String,
         state: DownloadState,
@@ -250,6 +251,31 @@ interface EpisodeDao {
 
     @Query("UPDATE episodes SET downloadState = 'NONE', downloadProgress = 0, localFilePath = NULL, fileSizeBytes = 0 WHERE downloadState = 'DOWNLOADING'")
     suspend fun resetInterruptedDownloads()
+
+    @Query("UPDATE episodes SET autoDownloadPending = 1 WHERE guid IN (:guids)")
+    suspend fun markAutoDownloadPending(guids: List<String>)
+
+    @Query("UPDATE episodes SET autoDownloadPending = 0 WHERE autoDownloadPending = 1")
+    suspend fun clearAllAutoDownloadPending()
+
+    /**
+     * Deferred auto-downloads that still apply: the show is still subscribed, and the episode
+     * is unplayed, not downloaded and published at or after [publishedSinceMs]. Newest first.
+     */
+    @Query(
+        """
+        SELECT episodes.* FROM episodes
+        INNER JOIN podcasts ON episodes.podcastFeedUrl = podcasts.feedUrl
+        WHERE episodes.autoDownloadPending = 1
+          AND podcasts.isSubscribed = 1
+          AND episodes.isPlayed = 0
+          AND episodes.downloadState = 'NONE'
+          AND episodes.audioUrl != ''
+          AND episodes.publishedAtEpochMs >= :publishedSinceMs
+        ORDER BY episodes.publishedAtEpochMs DESC
+        """
+    )
+    suspend fun getPendingAutoDownloads(publishedSinceMs: Long): List<EpisodeEntity>
 
     @Query("SELECT COALESCE(SUM(fileSizeBytes), 0) FROM episodes WHERE downloadState = 'DOWNLOADED'")
     fun observeDownloadedBytes(): Flow<Long>

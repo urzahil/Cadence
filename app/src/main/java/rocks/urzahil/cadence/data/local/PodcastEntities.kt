@@ -77,7 +77,13 @@ data class EpisodeEntity(
      * Place in Up Next the user chose by dragging, lowest first. Null until the user reorders:
      * such episodes follow the ordered ones, oldest first.
      */
-    val upNextRank: Long? = null
+    val upNextRank: Long? = null,
+    /**
+     * Picked for auto-download when it first appeared, but not downloaded yet: the network
+     * didn't allow it at the time ("unmetered networks only" on mobile data). A later refresh
+     * on an allowed network downloads it. Cleared by any download state change.
+     */
+    val autoDownloadPending: Boolean = false
 )
 
 /** Builds the feed-scoped episode key stored in [EpisodeEntity.guid]. */
