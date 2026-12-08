@@ -1,6 +1,8 @@
 package rocks.urzahil.cadence.data.repository
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import androidx.test.core.app.ApplicationProvider
 import rocks.urzahil.cadence.data.download.EpisodeDownloadManager
@@ -45,8 +47,12 @@ import org.junit.rules.TemporaryFolder
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
+import org.robolectric.shadows.ShadowNetworkCapabilities
 import java.io.ByteArrayInputStream
 import java.time.Instant
+import java.time.ZoneOffset
+import java.time.ZonedDateTime
+import java.time.format.DateTimeFormatter
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
@@ -781,5 +787,71 @@ class PodcastRepositoryTest {
         assertEquals("play", resumed.action)
         assertEquals(600, resumed.positionSec)
         assertEquals("new", actions.getValue(two.audioUrl).action)
+    }
+
+    private fun setUnmetered(unmetered: Boolean) {
+        val cm = context.getSystemService(ConnectivityManager::class.java)
+        val caps = ShadowNetworkCapabilities.newInstance()
+        if (unmetered) shadowOf(caps).addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+        shadowOf(cm).setNetworkCapabilities(cm.activeNetwork, caps)
+    }
+
+    private fun daysAgo(days: Long): String =
+        DateTimeFormatter.RFC_1123_DATE_TIME.format(ZonedDateTime.now(ZoneOffset.UTC).minusDays(days))
+
+    // Regression: an episode first seen on mobile data with "unmetered networks only" was never
+    // auto-downloaded, because only the refresh that inserted it ever considered it.
+    @Test
+    fun autoDownloadDeferredOnMeteredNetworkHappensOnNextUnmeteredRefresh() = runBlocking {
+        prefs.setAutoDownloadNewEpisodes(true)
+        prefs.setAutoDownloadUnmeteredOnly(true)
+        routes["GET /two.mp3"] = { MockResponse().setBody("audio") }
+        val one = TestFeeds.Item(guid = "ep-1", title = "One", audioPath = "/one.mp3", pubDate = daysAgo(3))
+        val two = TestFeeds.Item(guid = "ep-2", title = "Two", audioPath = "/two.mp3", pubDate = daysAgo(1))
+        serveFeed("/feed.xml", "Show", listOf(one))
+        val feedUrl = url("/feed.xml")
+        repository.subscribeToFeed(feedUrl)
+        val ep2 = episodeKey(feedUrl, "ep-2")
+
+        setUnmetered(false)
+        serveFeed("/feed.xml", "Show", listOf(one, two))
+        repository.refreshAll()
+        repository.awaitActiveDownloads()
+        assertEquals(DownloadState.NONE, database.episodeDao().getEpisode(ep2)!!.downloadState)
+
+        setUnmetered(true)
+        repository.refreshAll()
+        repository.awaitActiveDownloads()
+        val downloaded = database.episodeDao().getEpisode(ep2)!!
+        assertEquals(DownloadState.DOWNLOADED, downloaded.downloadState)
+        assertFalse(downloaded.autoDownloadPending)
+        // The episode that was already there when auto-download looked is left alone.
+        assertEquals(DownloadState.NONE, database.episodeDao().getEpisode(episodeKey(feedUrl, "ep-1"))!!.downloadState)
+    }
+
+    @Test
+    fun turningAutoDownloadOffDropsDeferredDownloads() = runBlocking {
+        prefs.setAutoDownloadNewEpisodes(true)
+        prefs.setAutoDownloadUnmeteredOnly(true)
+        routes["GET /two.mp3"] = { MockResponse().setBody("audio") }
+        val one = TestFeeds.Item(guid = "ep-1", title = "One", audioPath = "/one.mp3", pubDate = daysAgo(3))
+        val two = TestFeeds.Item(guid = "ep-2", title = "Two", audioPath = "/two.mp3", pubDate = daysAgo(1))
+        serveFeed("/feed.xml", "Show", listOf(one))
+        val feedUrl = url("/feed.xml")
+        repository.subscribeToFeed(feedUrl)
+        val ep2 = episodeKey(feedUrl, "ep-2")
+
+        setUnmetered(false)
+        serveFeed("/feed.xml", "Show", listOf(one, two))
+        repository.refreshAll()
+        assertTrue(database.episodeDao().getEpisode(ep2)!!.autoDownloadPending)
+
+        prefs.setAutoDownloadNewEpisodes(false)
+        repository.refreshAll()
+        prefs.setAutoDownloadNewEpisodes(true)
+        setUnmetered(true)
+        repository.refreshAll()
+        repository.awaitActiveDownloads()
+        assertEquals(DownloadState.NONE, database.episodeDao().getEpisode(ep2)!!.downloadState)
     }
 }

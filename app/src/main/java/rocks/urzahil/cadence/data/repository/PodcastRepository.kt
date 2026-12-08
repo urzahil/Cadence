@@ -416,8 +416,7 @@ class PodcastRepository(
         val subscribed = podcastDao.getSubscribedPodcasts().filter { it.feedUrl !in justAdded }
         val autoDownloadCutoffMs = System.currentTimeMillis() - AUTO_DOWNLOAD_MAX_AGE_MS
         val playbackPrefs = syncPreferences.getPlaybackPreferences()
-        val autoDownloadNew = playbackPrefs.autoDownloadNewEpisodes &&
-            (!playbackPrefs.autoDownloadUnmeteredOnly || isOnUnmeteredNetwork())
+        val autoDownloadNew = playbackPrefs.autoDownloadNewEpisodes
 
         val results = subscribed.mapConcurrently(FEED_FETCH_CONCURRENCY) { podcast ->
             runCatchingCancellable {
@@ -425,7 +424,7 @@ class PodcastRepository(
                 // Unchanged upstream: no body to download, no parse, no database writes.
                 // Counts as a successful refresh.
                 if (fetched is FeedFetch.Parsed) {
-                    val newEpisodes = database.withTransaction {
+                    database.withTransaction {
                         podcastDao.upsertPodcast(
                             fetched.feed.podcast.copy(
                                 subscribedAtEpochMs = podcast.subscribedAtEpochMs,
@@ -434,22 +433,35 @@ class PodcastRepository(
                                 lastModified = fetched.storableLastModified
                             )
                         )
-                        upsertEpisodesPreservingLocalState(fetched.feed.episodes)
-                    }
-                    if (autoDownloadNew) {
-                        // Only recent ones, and only a few: when a show moves hosts and its GUIDs
-                        // change, its whole back catalogue looks "new" and must not all download.
-                        newEpisodes
-                            .filter {
-                                !it.isPlayed && it.audioUrl.isNotBlank() &&
-                                    it.publishedAtEpochMs >= autoDownloadCutoffMs
-                            }
-                            .sortedByDescending { it.publishedAtEpochMs }
-                            .take(AUTO_DOWNLOAD_MAX_PER_FEED)
-                            .forEach { downloadEpisode(it) }
+                        val inserted = upsertEpisodesPreservingLocalState(fetched.feed.episodes)
+                        if (autoDownloadNew) {
+                            // Only recent ones, and only a few: when a show moves hosts and its
+                            // GUIDs change, its whole back catalogue looks "new" and must not all
+                            // download. Marked rather than downloaded here: an episode first seen
+                            // on a network auto-downloads may not use is still fetched on the
+                            // next refresh that runs on one.
+                            val picked = inserted
+                                .filter {
+                                    !it.isPlayed && it.audioUrl.isNotBlank() &&
+                                        it.publishedAtEpochMs >= autoDownloadCutoffMs
+                                }
+                                .sortedByDescending { it.publishedAtEpochMs }
+                                .take(AUTO_DOWNLOAD_MAX_PER_FEED)
+                                .map { it.guid }
+                            if (picked.isNotEmpty()) episodeDao.markAutoDownloadPending(picked)
+                        }
                     }
                 }
             }
+        }
+        if (autoDownloadNew) {
+            if (!playbackPrefs.autoDownloadUnmeteredOnly || isOnUnmeteredNetwork()) {
+                episodeDao.getPendingAutoDownloads(publishedSinceMs = autoDownloadCutoffMs)
+                    .forEach { downloadEpisode(it) }
+            }
+        } else {
+            // Turning auto-download off drops what it was still waiting to fetch.
+            episodeDao.clearAllAutoDownloadPending()
         }
         val failedFeeds = subscribed.zip(results)
             .filter { (_, result) -> result.isFailure }
@@ -714,7 +726,8 @@ class PodcastRepository(
                 downloadState = if (keepOldDownload) old.downloadState else target.downloadState,
                 downloadProgress = if (keepOldDownload) old.downloadProgress else target.downloadProgress,
                 localFilePath = if (keepOldDownload) old.localFilePath else target.localFilePath,
-                fileSizeBytes = if (keepOldDownload) old.fileSizeBytes else target.fileSizeBytes
+                fileSizeBytes = if (keepOldDownload) old.fileSizeBytes else target.fileSizeBytes,
+                autoDownloadPending = target.autoDownloadPending || old.autoDownloadPending
             )
             episodeDao.updateEpisode(updated)
             merged[updated.guid] = updated

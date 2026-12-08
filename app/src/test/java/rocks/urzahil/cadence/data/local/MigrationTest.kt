@@ -133,4 +133,17 @@ class MigrationTest {
             database.close()
         }
     }
+
+    @Test
+    fun migratedEpisodesHaveNoPendingAutoDownload() = runBlocking {
+        createVersion2Database()
+
+        val database = CadenceDatabase.create(context, dbName)
+        try {
+            val one = database.episodeDao().getEpisode(episodeKey("https://example.com/feed.xml", "ep-1"))
+            assertEquals(false, one!!.autoDownloadPending)
+        } finally {
+            database.close()
+        }
+    }
 }

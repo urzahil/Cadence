@@ -25,7 +25,7 @@ class CadenceTypeConverters {
         PendingGPodderActionEntity::class,
         PendingSubscriptionChangeEntity::class
     ],
-    version = 5,
+    version = 6,
     exportSchema = true
 )
 @TypeConverters(CadenceTypeConverters::class)
@@ -78,8 +78,15 @@ abstract class CadenceDatabase : RoomDatabase() {
             }
         }
 
+        /** Remembers auto-downloads deferred until an allowed network; none are pending yet. */
+        private val MIGRATION_5_6 = object : Migration(5, 6) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE episodes ADD COLUMN autoDownloadPending INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
         val ALL_MIGRATIONS: Array<Migration> =
-            arrayOf(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
+            arrayOf(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
 
         fun create(context: Context, name: String = DATABASE_NAME): CadenceDatabase =
             Room.databaseBuilder(
