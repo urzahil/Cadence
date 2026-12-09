@@ -237,15 +237,25 @@ class PodcastRepository(
             isPlayed = reachedEnd || episode.isPlayed
         )
         if (queueGPodderAction && isGPodderConfigured()) {
+            val totalSec = TimeUnit.MILLISECONDS.toSeconds(resolvedDuration).toInt().takeIf { it > 0 }
+            // gPodder has no "played" flag: other clients decide from position against total.
+            // A finished episode is reported at its full length, as "mark played" does, so one
+            // that stopped short of the duration its feed claims still counts as played there.
+            val positionSec = if (reachedEnd && totalSec != null) {
+                totalSec
+            } else {
+                TimeUnit.MILLISECONDS.toSeconds(position).toInt()
+            }
             pendingActionDao.replaceActionForEpisode(
                 PendingGPodderActionEntity(
                     podcastFeedUrl = episode.podcastFeedUrl,
                     episodeAudioUrl = episode.audioUrl,
                     action = "play",
                     timestampIso = GPodderTime.format(Instant.now()),
-                    startedSec = TimeUnit.MILLISECONDS.toSeconds(startedMs.coerceIn(0L, position)).toInt(),
-                    positionSec = TimeUnit.MILLISECONDS.toSeconds(position).toInt(),
-                    totalSec = TimeUnit.MILLISECONDS.toSeconds(resolvedDuration).toInt().takeIf { it > 0 }
+                    startedSec = TimeUnit.MILLISECONDS.toSeconds(startedMs.coerceIn(0L, position)).toInt()
+                        .coerceAtMost(positionSec),
+                    positionSec = positionSec,
+                    totalSec = totalSec
                 )
             )
         }
