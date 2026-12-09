@@ -480,7 +480,8 @@ private fun EpisodeCardProgress(
 
 /**
  * Elapsed time on the left and, on the right, either the episode's full length or the time
- * left, as [showRemainingTime] says. Both are bare times, like the Now Playing sheet's.
+ * left, as [showRemainingTime] says. The time left carries a leading minus, like the Now Playing
+ * sheet's.
  */
 @Composable
 fun EpisodeProgress(
@@ -507,7 +508,11 @@ fun EpisodeProgress(
             )
             val trailingMs = if (showRemainingTime) remainingMs else position.durationMs
             Text(
-                text = FormatUtils.formatDuration(trailingMs),
+                text = if (showRemainingTime) {
+                    "-${FormatUtils.formatDuration(trailingMs)}"
+                } else {
+                    FormatUtils.formatDuration(trailingMs)
+                },
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.semantics {
@@ -943,7 +948,7 @@ private fun NowPlayingScrubber(
         }
         val trailingText = if (canSeek) FormatUtils.formatDuration(trailingMs) else "--:--"
         Text(
-            text = trailingText,
+            text = if (showRemainingTime && canSeek) "-$trailingText" else trailingText,
             style = MaterialTheme.typography.labelMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.semantics {
