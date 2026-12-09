@@ -550,6 +550,31 @@ class PodcastRepositoryTest {
         assertTrue(repository.getUpNext().none { it.episode.guid == ep })
     }
 
+    // Regression: the uploaded action carried the position the file ran out at, short of the
+    // total, so other gPodder clients showed the finished episode as still in progress.
+    @Test
+    fun finishedEpisodeIsReportedToGPodderAtItsFullLength() = runBlocking {
+        prefs.saveGPodderCredentials(url("/"), "user", "secret", "phone-1")
+        serveFeed("/feed.xml", "Show", twoEpisodes)
+        val feedUrl = url("/feed.xml")
+        repository.subscribeToFeed(feedUrl)
+        val ep = episodeKey(feedUrl, "ep-1")
+
+        repository.recordPlaybackProgress(
+            guid = ep,
+            positionMs = 920_000,
+            durationMs = 1_000_000,
+            startedMs = 0,
+            queueGPodderAction = true,
+            markPlayed = true
+        )
+
+        val action = database.pendingActionDao().getAllActions().single()
+        assertEquals("play", action.action)
+        assertEquals(1_000, action.totalSec)
+        assertEquals(1_000, action.positionSec)
+    }
+
     // Regression: the lookup was a bare audioUrl match with LIMIT 1, so an action for an
     // episode two shows both publish could land on whichever row was inserted first.
     @Test
