@@ -250,6 +250,7 @@ fun CadenceApp(viewModel: MainViewModel) {
                     onCancelDownload = viewModel::cancelDownload,
                     onDeleteDownload = requestDeleteDownload,
                     onTogglePlayed = viewModel::togglePlayed,
+                    onMarkEpisodesPlayed = { selected -> viewModel.markEpisodesPlayed(selected, isPlayed = true) },
                     onOpenPodcast = { navController.navigate(podcastRoute(it)) },
                     onGoToLibrary = { navController.navigateToTab(TopDestination.LIBRARY) }
                 )

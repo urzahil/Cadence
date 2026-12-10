@@ -276,6 +276,8 @@ fun EpisodeCard(
     modifier: Modifier = Modifier,
     /** Show the time left instead of the episode's full length on the right of the progress bar. */
     showRemainingTime: Boolean = false,
+    /** Tighter padding, smaller artwork and play button, for denser lists such as Up Next. */
+    compact: Boolean = false,
     isSelected: Boolean = false,
     inSelectionMode: Boolean = false,
     onLongClick: (() -> Unit)? = null,
@@ -317,17 +319,22 @@ fun EpisodeCard(
                 onLongClick = onLongClick
             )
     ) {
-        Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
+        Column(
+            modifier = Modifier.padding(
+                horizontal = if (compact) 12.dp else 16.dp,
+                vertical = if (compact) 6.dp else 10.dp
+            )
+        ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                horizontalArrangement = Arrangement.spacedBy(if (compact) 10.dp else 12.dp)
             ) {
                 PodcastArtwork(
                     url = artworkUrl,
                     contentDescription = null,
-                    cornerRadius = 16.dp,
+                    cornerRadius = if (compact) 12.dp else 16.dp,
                     modifier = Modifier
-                        .size(56.dp)
+                        .size(if (compact) 48.dp else 56.dp)
                         .then(
                             if (onOpenPodcastClick != null && !inSelectionMode) {
                                 Modifier.clickable(
@@ -347,7 +354,7 @@ fun EpisodeCard(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
-                    Spacer(Modifier.height(2.dp))
+                    if (!compact) Spacer(Modifier.height(2.dp))
                     Text(
                         text = episode.title,
                         style = MaterialTheme.typography.titleMedium,
@@ -359,7 +366,7 @@ fun EpisodeCard(
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
-                    Spacer(Modifier.height(4.dp))
+                    Spacer(Modifier.height(if (compact) 2.dp else 4.dp))
                     Text(
                         text = episodeMetaText(episode),
                         style = MaterialTheme.typography.bodyMedium,
@@ -368,7 +375,7 @@ fun EpisodeCard(
                 }
 
                 if (inSelectionMode) {
-                    IconButton(onClick = onClick, modifier = Modifier.size(46.dp)) {
+                    IconButton(onClick = onClick, modifier = Modifier.size(if (compact) 40.dp else 46.dp)) {
                         Icon(
                             imageVector = if (isSelected) Icons.Rounded.CheckCircle else Icons.Rounded.RadioButtonUnchecked,
                             contentDescription = if (isSelected) "Selected" else "Not selected",
@@ -396,7 +403,7 @@ fun EpisodeCard(
                                 MaterialTheme.colorScheme.onPrimaryContainer
                             }
                         ),
-                        modifier = Modifier.size(46.dp)
+                        modifier = Modifier.size(if (compact) 40.dp else 46.dp)
                     ) {
                         Icon(
                             imageVector = if (isCurrentEpisode && isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
@@ -417,7 +424,7 @@ fun EpisodeCard(
                 showRemainingTime = showRemainingTime
             )
 
-            Spacer(Modifier.height(6.dp))
+            Spacer(Modifier.height(if (compact) 0.dp else 6.dp))
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
