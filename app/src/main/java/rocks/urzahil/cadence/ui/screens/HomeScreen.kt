@@ -283,7 +283,7 @@ fun HomeScreen(
                                 // Leave room for the floating selection bar only while it is shown.
                                 bottom = if (inSelectionMode) 96.dp else 16.dp
                             ),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
                             modifier = Modifier.fillMaxSize()
                         ) {
                             items(items = shownEpisodes, key = { it.episode.guid }) { item ->
@@ -295,6 +295,7 @@ fun HomeScreen(
                                         isPlaying = playbackState.isPlaying,
                                         livePosition = if (isCurrent) playbackPosition else null,
                                         showRemainingTime = showRemainingTime,
+                                        compact = true,
                                         isSelected = item.episode.guid in selectedGuids,
                                         inSelectionMode = inSelectionMode,
                                         onClick = {
