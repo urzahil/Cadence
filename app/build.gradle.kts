@@ -16,7 +16,7 @@ android {
         targetSdk = 36
         // Must increase with every APK handed out, or installs refuse it as an update.
         versionCode = 8
-        versionName = "1.3.4"
+        versionName = "1.3.5"
     }
 
     signingConfigs {
