@@ -241,7 +241,10 @@ class PodcastRepository(
             // gPodder has no "played" flag: other clients decide from position against total.
             // A finished episode is reported at its full length, as "mark played" does, so one
             // that stopped short of the duration its feed claims still counts as played there.
-            val positionSec = if (reachedEnd && totalSec != null) {
+            // So is one already marked played: starting playback unmarks an episode, so it is
+            // only still played here when the user marked it while listening, and reporting the
+            // position would replace the "finished" action that mark queued.
+            val positionSec = if ((reachedEnd || episode.isPlayed) && totalSec != null) {
                 totalSec
             } else {
                 TimeUnit.MILLISECONDS.toSeconds(position).toInt()
