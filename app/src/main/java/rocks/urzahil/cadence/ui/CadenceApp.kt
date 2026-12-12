@@ -6,6 +6,16 @@ import android.net.Uri
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContentTransitionScope
+import androidx.compose.animation.AnimatedContentTransitionScope.SlideDirection
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.LinearOutSlowInEasing
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
@@ -37,6 +47,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.navigation.NavBackStackEntry
 import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.NavHostController
 import androidx.navigation.NavType
@@ -75,6 +86,44 @@ private const val EPISODE_ROUTE = "episode/{guid}"
 // Navigation decodes arguments itself, so they are encoded here and never decoded again.
 private fun podcastRoute(feedUrl: String) = "podcast/${Uri.encode(feedUrl)}"
 private fun episodeRoute(guid: String) = "episode/${Uri.encode(guid)}"
+
+// Screen transitions. Navigation's default is a 700 ms crossfade both ways, which feels slow going back:
+// the screen returned to (the Podcasts grid, say) is rebuilt with all its artwork while it fades in.
+// Material's shared-axis and fade-through patterns are shorter, and the same length in both directions.
+private const val SLIDE_MS = 300
+private const val FADE_OUT_MS = 90
+private const val FADE_IN_MS = 210
+
+private val topRoutes = TopDestination.entries.mapTo(HashSet()) { it.route }
+
+private fun NavBackStackEntry.isTopLevel() = destination.route in topRoutes
+
+private typealias NavTransitionScope = AnimatedContentTransitionScope<NavBackStackEntry>
+
+// Switching tabs (or going back to the first tab): a quick fade-through, no direction implied.
+private fun fadeThroughIn(): EnterTransition =
+    fadeIn(tween(FADE_IN_MS, delayMillis = FADE_OUT_MS, easing = LinearOutSlowInEasing))
+
+private fun fadeThroughOut(): ExitTransition = fadeOut(tween(FADE_OUT_MS, easing = LinearEasing))
+
+// Opening a show or an episode, and going back from one: a short slide along the reading direction.
+private fun NavTransitionScope.sharedAxisIn(towards: SlideDirection): EnterTransition =
+    slideIntoContainer(towards, tween(SLIDE_MS, easing = FastOutSlowInEasing)) { it / 10 } + fadeThroughIn()
+
+private fun NavTransitionScope.sharedAxisOut(towards: SlideDirection): ExitTransition =
+    slideOutOfContainer(towards, tween(SLIDE_MS, easing = FastOutSlowInEasing)) { it / 10 } + fadeThroughOut()
+
+private fun NavTransitionScope.enterScreen(): EnterTransition =
+    if (targetState.isTopLevel()) fadeThroughIn() else sharedAxisIn(SlideDirection.Start)
+
+private fun NavTransitionScope.exitScreen(): ExitTransition =
+    if (targetState.isTopLevel()) fadeThroughOut() else sharedAxisOut(SlideDirection.Start)
+
+private fun NavTransitionScope.popEnterScreen(): EnterTransition =
+    if (initialState.isTopLevel()) fadeThroughIn() else sharedAxisIn(SlideDirection.End)
+
+private fun NavTransitionScope.popExitScreen(): ExitTransition =
+    if (initialState.isTopLevel()) fadeThroughOut() else sharedAxisOut(SlideDirection.End)
 
 private fun NavHostController.navigateToTab(destination: TopDestination) {
     navigate(destination.route) {
@@ -226,6 +275,10 @@ fun CadenceApp(viewModel: MainViewModel) {
         NavHost(
             navController = navController,
             startDestination = TopDestination.HOME.route,
+            enterTransition = { enterScreen() },
+            exitTransition = { exitScreen() },
+            popEnterTransition = { popEnterScreen() },
+            popExitTransition = { popExitScreen() },
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
