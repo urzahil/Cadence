@@ -236,6 +236,27 @@ class PodcastRepositoryTest {
         assertTrue(database.episodeDao().getEpisode(ep1)!!.isPlayed)
     }
 
+    // Regression: marking the playing episode played queued a "finished" action, and the
+    // progress save on the next pause replaced it with the current position, so gPodder (and
+    // every other client) saw the episode as only partly listened to.
+    @Test
+    fun markingPlayedWhilePlayingIsNotRevertedInGPodderByProgressSaves() = runBlocking {
+        serveFeed("/feed.xml", "Show", twoEpisodes)
+        val feedUrl = url("/feed.xml")
+        repository.subscribeToFeed(feedUrl)
+        prefs.saveGPodderCredentials(url("/"), "user", "secret", "phone-1")
+        val ep1 = episodeKey(feedUrl, "ep-1")
+
+        repository.recordPlaybackProgress(ep1, 60_000, 3_600_000, 0, queueGPodderAction = true)
+        repository.setEpisodePlayed(ep1, isPlayed = true)
+        repository.recordPlaybackProgress(ep1, 70_000, 3_600_000, 0, queueGPodderAction = true)
+
+        val action = database.pendingActionDao().getAllActions().single()
+        assertEquals("play", action.action)
+        assertEquals(3_600, action.positionSec)
+        assertEquals(3_600, action.totalSec)
+    }
+
     @Test
     fun unsubscribeDeletesDownloadedFiles() = runBlocking {
         serveFeed("/feed.xml", "Show", twoEpisodes)
