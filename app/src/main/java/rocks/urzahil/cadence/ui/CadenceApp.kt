@@ -10,12 +10,14 @@ import androidx.compose.animation.AnimatedContentTransitionScope
 import androidx.compose.animation.AnimatedContentTransitionScope.SlideDirection
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.core.FastOutLinearInEasing
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.LinearOutSlowInEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
@@ -124,6 +126,20 @@ private fun NavTransitionScope.popEnterScreen(): EnterTransition =
 
 private fun NavTransitionScope.popExitScreen(): ExitTransition =
     if (initialState.isTopLevel()) fadeThroughOut() else sharedAxisOut(SlideDirection.End)
+
+// The back gesture (predictive back) doesn't use the pop transitions above: Navigation seeks a separate pair
+// with the swipe, and its defaults are springs, a 0.7 scale with no fade on the page being closed. The finger
+// only moves the spring's quick start, so after release the page sits nearly still through the spring's long
+// tail and then vanishes. These are tweens of the same 300 ms as a tap, so they follow the finger evenly and
+// finish within what's left of 300 ms once the finger lifts; the page fades out instead of popping away.
+private const val PREDICTIVE_BACK_SCALE = 0.9f
+
+private fun predictivePopEnterScreen(): EnterTransition =
+    fadeIn(tween(SLIDE_MS, easing = LinearOutSlowInEasing))
+
+private fun predictivePopExitScreen(): ExitTransition =
+    scaleOut(tween(SLIDE_MS, easing = LinearEasing), targetScale = PREDICTIVE_BACK_SCALE) +
+        fadeOut(tween(SLIDE_MS, easing = FastOutLinearInEasing))
 
 private fun NavHostController.navigateToTab(destination: TopDestination) {
     navigate(destination.route) {
@@ -279,6 +295,8 @@ fun CadenceApp(viewModel: MainViewModel) {
             exitTransition = { exitScreen() },
             popEnterTransition = { popEnterScreen() },
             popExitTransition = { popExitScreen() },
+            predictivePopEnterTransition = { predictivePopEnterScreen() },
+            predictivePopExitTransition = { predictivePopExitScreen() },
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
