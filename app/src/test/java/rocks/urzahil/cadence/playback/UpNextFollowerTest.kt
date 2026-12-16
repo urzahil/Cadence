@@ -13,10 +13,20 @@ class UpNextFollowerTest {
     }
 
     @Test
-    fun nothingFollowsTheLastEpisode() {
-        val follower = UpNextFollower.update(null, "c", listOf("a", "b", "c"))
+    fun afterTheLastEpisodeTheTopOfUpNextFollows() {
+        var follower = UpNextFollower.update(null, "c", listOf("a", "b", "c"))
         assertNull(follower.nextGuid)
-        assertNull(UpNextFollower.resolveNext(follower, "c", listOf("a", "b")))
+        assertEquals("a", UpNextFollower.resolveNext(follower, "c", listOf("a", "b", "c")))
+        // Saved as played and gone from Up Next: still on to the top.
+        follower = UpNextFollower.update(follower, "c", listOf("a", "b"))
+        assertEquals("a", UpNextFollower.resolveNext(follower, "c", listOf("a", "b")))
+    }
+
+    @Test
+    fun nothingFollowsWhenUpNextIsEmptied() {
+        val follower = UpNextFollower.update(null, "c", listOf("c"))
+        assertNull(UpNextFollower.resolveNext(follower, "c", listOf("c")))
+        assertNull(UpNextFollower.resolveNext(follower, "c", emptyList()))
     }
 
     @Test
@@ -59,23 +69,29 @@ class UpNextFollowerTest {
     @Test
     fun theQueueIsTheRestOfUpNext() {
         val follower = UpNextFollower.update(null, "b", listOf("a", "b", "c", "d"))
-        assertEquals(listOf("c", "d"), UpNextFollower.tail(follower, "b", listOf("a", "b", "c", "d")))
+        assertEquals(listOf("c", "d", "a"), UpNextFollower.tail(follower, "b", listOf("a", "b", "c", "d")))
     }
 
     @Test
-    fun nothingIsQueuedBehindTheLastEpisode() {
+    fun theTopOfUpNextIsQueuedBehindTheLastEpisode() {
         var follower = UpNextFollower.update(null, "c", listOf("a", "b", "c"))
-        assertEquals(emptyList<String>(), UpNextFollower.tail(follower, "c", listOf("a", "b", "c")))
-        // Played and gone from Up Next: still nothing behind it, rather than back to the top.
+        assertEquals(listOf("a", "b"), UpNextFollower.tail(follower, "c", listOf("a", "b", "c")))
+        // Played and gone from Up Next: what is left at the top still follows.
         follower = UpNextFollower.update(follower, "c", listOf("a", "b"))
-        assertEquals(emptyList<String>(), UpNextFollower.tail(follower, "c", listOf("a", "b")))
+        assertEquals(listOf("a", "b"), UpNextFollower.tail(follower, "c", listOf("a", "b")))
+    }
+
+    @Test
+    fun theQueueWrapsAroundToEpisodesAboveTheCurrentOne() {
+        val follower = UpNextFollower.update(null, "b", listOf("a", "b", "c", "d"))
+        assertEquals(listOf("c", "d", "a"), UpNextFollower.tail(follower, "b", listOf("a", "b", "c", "d")))
     }
 
     @Test
     fun theQueueKeepsItsPlaceAfterTheEpisodeLeavesUpNext() {
         var follower = UpNextFollower.update(null, "b", listOf("a", "b", "c", "d"))
         follower = UpNextFollower.update(follower, "b", listOf("a", "c", "d"))
-        assertEquals(listOf("c", "d"), UpNextFollower.tail(follower, "b", listOf("a", "c", "d")))
+        assertEquals(listOf("c", "d", "a"), UpNextFollower.tail(follower, "b", listOf("a", "c", "d")))
     }
 
     @Test
@@ -96,5 +112,7 @@ class UpNextFollowerTest {
         var follower = UpNextFollower.update(null, "a", listOf("a", "b", "c"))
         follower = UpNextFollower.update(follower, "a", listOf("a", "c", "b"))
         assertEquals(listOf("c", "b"), UpNextFollower.tail(follower, "a", listOf("a", "c", "b")))
+        follower = UpNextFollower.update(follower, "a", listOf("c", "a", "b"))
+        assertEquals(listOf("b", "c"), UpNextFollower.tail(follower, "a", listOf("c", "a", "b")))
     }
 }
