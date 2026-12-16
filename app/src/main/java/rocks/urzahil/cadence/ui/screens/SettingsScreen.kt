@@ -197,7 +197,7 @@ fun SettingsScreen(
 
                     SettingsSwitchRow(
                         title = "Play next automatically",
-                        subtitle = "When an episode ends, start the one after it in Up Next",
+                        subtitle = "When an episode ends, start the one after it in Up Next, then carry on from the top",
                         checked = playbackPreferences.autoPlayNext,
                         onCheckedChange = onSetAutoPlayNext
                     )
