@@ -396,8 +396,8 @@ class PodcastRepository(
     }
 
     /**
-     * Runs ONLY on app startup or manual user pull-to-refresh / Sync Now.
-     * Never scheduled as a background OS job.
+     * Runs on app startup, when the app returns to the foreground after a while, on manual
+     * pull-to-refresh / Sync Now, and from the daily background refresh (`DailyRefreshWorker`).
      *
      * Serialised by [refreshMutex]: a second call waits for the first to finish instead of
      * racing it over the pending gPodder queues and sync cursors.
