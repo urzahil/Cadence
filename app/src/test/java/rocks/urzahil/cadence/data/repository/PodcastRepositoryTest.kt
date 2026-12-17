@@ -72,6 +72,7 @@ class PodcastRepositoryTest {
     /** Path -> response body; anything else is a 404. */
     private val routes = ConcurrentHashMap<String, () -> MockResponse>()
     private val requests = CopyOnWriteArrayList<RecordedRequest>()
+    private val actionsQueued = AtomicInteger()
 
     @Before
     fun setUp() {
@@ -95,7 +96,8 @@ class PodcastRepositoryTest {
             rssFeedParser = RssFeedParser(),
             gPodderClient = GPodderClient(http),
             downloadManager = EpisodeDownloadManager(tmp.newFolder("episodes"), http, database.episodeDao()),
-            syncPreferences = prefs
+            syncPreferences = prefs,
+            onEpisodeActionsQueued = { actionsQueued.incrementAndGet() }
         )
     }
 
@@ -738,6 +740,90 @@ class PodcastRepositoryTest {
         repository.refreshAll()
 
         assertEquals(200L, prefs.getGPodderConfig().lastEpisodeSyncSec)
+    }
+
+    @Test
+    fun queuedEpisodeActionsAreUploadedWithoutAFullSync() = runBlocking {
+        serveFeed("/feed.xml", "Show", twoEpisodes)
+        val feedUrl = url("/feed.xml")
+        repository.subscribeToFeed(feedUrl)
+        prefs.saveGPodderCredentials(url("/"), "user", "secret", "phone-1")
+        prefs.updateSyncTimestamps(episodeSyncSec = 150)
+        serveGPodder()
+
+        repository.recordPlaybackProgress(episodeKey(feedUrl, "ep-1"), 300_000, 3_600_000, 0, queueGPodderAction = true)
+        repository.setEpisodePlayed(episodeKey(feedUrl, "ep-2"), isPlayed = true)
+        assertEquals(2, actionsQueued.get())
+        requests.clear()
+
+        repository.uploadPendingEpisodeActions()
+
+        // Only the upload: no subscription or feed requests, and no pull.
+        assertEquals(
+            listOf("POST /api/2/auth/user/login.json", "POST /api/2/episodes/user.json"),
+            requests.map { "${it.method} ${it.requestUrl?.encodedPath}" }
+        )
+        val uploaded = Json.parseToJsonElement(requests.last().body.readUtf8()).jsonArray
+        assertEquals(
+            setOf(url("/one.mp3"), url("/two.mp3")),
+            uploaded.map { it.jsonObject["episode"]!!.jsonPrimitive.content }.toSet()
+        )
+        assertTrue(database.pendingActionDao().getAllActions().isEmpty())
+        // Pulling moves the cursor, not uploading: other devices' actions may still be behind it.
+        assertEquals(150L, prefs.getGPodderConfig().lastEpisodeSyncSec)
+
+        // Nothing queued: no request at all.
+        requests.clear()
+        repository.uploadPendingEpisodeActions()
+        assertTrue(requests.isEmpty())
+    }
+
+    @Test
+    fun failedEarlyUploadKeepsTheActionsQueued() = runBlocking {
+        serveFeed("/feed.xml", "Show", twoEpisodes)
+        val feedUrl = url("/feed.xml")
+        repository.subscribeToFeed(feedUrl)
+        prefs.saveGPodderCredentials(url("/"), "user", "secret", "phone-1")
+        serveGPodder()
+        routes["POST /api/2/episodes/user.json"] = { MockResponse().setResponseCode(503) }
+        repository.recordPlaybackProgress(episodeKey(feedUrl, "ep-1"), 300_000, 3_600_000, 0, queueGPodderAction = true)
+
+        val failure = runCatching { repository.uploadPendingEpisodeActions() }.exceptionOrNull()
+
+        assertNotNull(failure)
+        assertEquals(1, database.pendingActionDao().getAllActions().size)
+
+        // Still queued, so the next sync uploads it.
+        routes["POST /api/2/episodes/user.json"] = { json("""{"timestamp": 201}""") }
+        assertTrue(repository.refreshAll().gPodderSynced)
+        assertTrue(database.pendingActionDao().getAllActions().isEmpty())
+    }
+
+    // The server sends an early upload back on the next sync, since the upload couldn't move
+    // the cursor. Applying it would undo what happened locally since (here a seek while paused,
+    // which queues no action).
+    @Test
+    fun earlyUploadedActionComingBackDoesNotOverwriteLocalProgress() = runBlocking {
+        serveFeed("/feed.xml", "Show", twoEpisodes)
+        val feedUrl = url("/feed.xml")
+        val ep1 = episodeKey(feedUrl, "ep-1")
+        repository.subscribeToFeed(feedUrl)
+        prefs.saveGPodderCredentials(url("/"), "user", "secret", "phone-1")
+        serveGPodder()
+        repository.recordPlaybackProgress(ep1, 300_000, 3_600_000, 0, queueGPodderAction = true)
+        repository.uploadPendingEpisodeActions()
+        val echoed = requests.last { it.method == "POST" && it.requestUrl?.encodedPath == "/api/2/episodes/user.json" }
+            .body.readUtf8()
+        repository.recordPlaybackProgress(ep1, 900_000, 3_600_000, 300_000, queueGPodderAction = false)
+
+        serveGPodder(episodeActions = { json("""{"timestamp": 200, "actions": $echoed}""") })
+        val summary = repository.refreshAll()
+
+        assertTrue(summary.gPodderSynced)
+        assertEquals(900_000L, database.episodeDao().getEpisode(ep1)!!.positionMs)
+        // The cursor is now past the early upload, so it is no longer remembered.
+        assertEquals(200L, prefs.getGPodderConfig().lastEpisodeSyncSec)
+        assertTrue(prefs.getEarlyUploadedActions().isEmpty())
     }
 
     @Test

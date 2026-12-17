@@ -70,7 +70,12 @@ class PodcastRepository(
     private val gPodderClient: GPodderClient,
     private val downloadManager: EpisodeDownloadManager,
     val syncPreferences: SyncPreferences,
-    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    /**
+     * Called after a gPodder episode action is queued (pause, end of an episode, marking played
+     * or unplayed), to have [uploadPendingEpisodeActions] run soon instead of at the next sync.
+     */
+    private val onEpisodeActionsQueued: () -> Unit = {}
 ) {
     private val podcastDao = database.podcastDao()
     private val episodeDao = database.episodeDao()
@@ -261,6 +266,7 @@ class PodcastRepository(
                     totalSec = totalSec
                 )
             )
+            onEpisodeActionsQueued()
         }
     }
 
@@ -287,6 +293,7 @@ class PodcastRepository(
                 }
             }
         }
+        if (queueGPodderActions) onEpisodeActionsQueued()
     }
 
     /** Reads the current played state and progress of [guids], for [restorePlayStates]. */
@@ -334,6 +341,7 @@ class PodcastRepository(
                 pendingActionDao.replaceActionsForEpisodes(actions)
             }
         }
+        if (queueGPodderActions) onEpisodeActionsQueued()
     }
 
     private fun playedStateAction(
@@ -486,10 +494,11 @@ class PodcastRepository(
         if (subscriptionSync != null) {
             runCatchingCancellable {
                 syncEpisodeActions(config, unavailableFeeds = failedFeeds + subscriptionSync.failedFeeds)
-            }.onSuccess { episodeCursor ->
+            }.onSuccess { episodeSync ->
                 syncPreferences.updateSyncTimestamps(
                     subscriptionSyncSec = subscriptionSync.cursor,
-                    episodeSyncSec = episodeCursor
+                    episodeSyncSec = episodeSync.cursor,
+                    clearEarlyUploads = !episodeSync.cursorHeld
                 )
                 gPodderSynced = true
                 if (subscriptionSync.failedFeeds.isNotEmpty()) {
@@ -596,11 +605,12 @@ class PodcastRepository(
      * [unavailableFeeds] (its refresh or remote subscription failed this time), the episode may
      * simply be missing for now, so the cursor isn't advanced and the action is fetched again.
      */
-    private suspend fun syncEpisodeActions(config: GPodderConfig, unavailableFeeds: Set<String>): Long {
+    private suspend fun syncEpisodeActions(config: GPodderConfig, unavailableFeeds: Set<String>): EpisodeSyncResult {
         // Pull remote episode actions: newest per episode, skipped when a newer local
         // action is still pending (it will be pushed below).
         val epResp = gPodderClient.getEpisodeActions(config, config.lastEpisodeSyncSec)
         val pendingByEpisode = pendingActionDao.getAllActions().associateBy { it.episodeAudioUrl }
+        val earlyUploads = syncPreferences.getEarlyUploadedActions()
         val latestRemote = epResp.actions
             .filter { it.action.lowercase() in setOf("play", "new") }
             .groupBy { it.episode }
@@ -608,6 +618,11 @@ class PodcastRepository(
 
         var holdCursor = false
         for ((audioUrl, action) in latestRemote) {
+            // This device's own latest action, uploaded by [uploadPendingEpisodeActions] since
+            // the last sync: the local state is already that or newer, so leave it alone.
+            val remoteSec = GPodderTime.parse(action.timestamp)?.epochSecond
+            if (remoteSec != null && SyncPreferences.earlyUploadKey(remoteSec, audioUrl) in earlyUploads) continue
+
             // The feed the action names wins; only then any subscribed show carrying that
             // audio URL (the feed URL may be spelled differently on the server).
             val localEp = episodeDao.getEpisodeByAudioUrlInFeed(action.podcast, audioUrl)
@@ -641,29 +656,84 @@ class PodcastRepository(
         }
 
         // Push pending local episode actions.
-        var latestEpTimestamp = epResp.timestamp
         val pendingActions = pendingActionDao.getAllActions()
-        if (pendingActions.isNotEmpty()) {
-            val dtoList = pendingActions.map { pending ->
-                EpisodeActionDto(
-                    podcast = pending.podcastFeedUrl,
-                    episode = pending.episodeAudioUrl,
-                    device = config.deviceId,
-                    action = pending.action,
-                    // Rows from older versions used ISO_INSTANT; normalise to the API format.
-                    timestamp = GPodderTime.parse(pending.timestampIso)?.let(GPodderTime::format),
-                    started = pending.startedSec.takeIf { pending.action == "play" },
-                    position = pending.positionSec.takeIf { pending.action == "play" },
-                    total = pending.totalSec.takeIf { pending.action == "play" }
-                )
-            }
-            val uploadEpResp = gPodderClient.uploadEpisodeActions(config, dtoList)
-            latestEpTimestamp = maxOf(latestEpTimestamp, uploadEpResp.timestamp)
-            pendingActionDao.deleteActionsUpTo(pendingActions.maxOf { it.id })
-        }
+        val uploadTimestamp = if (pendingActions.isEmpty()) 0L else pushEpisodeActions(config, pendingActions)
+        val latestEpTimestamp = maxOf(epResp.timestamp, uploadTimestamp)
 
-        return if (holdCursor) config.lastEpisodeSyncSec else latestEpTimestamp
+        return if (holdCursor) {
+            EpisodeSyncResult(cursor = config.lastEpisodeSyncSec, cursorHeld = true)
+        } else {
+            EpisodeSyncResult(cursor = latestEpTimestamp, cursorHeld = false)
+        }
     }
+
+    /**
+     * Uploads the queued episode actions now, without the rest of a sync: called shortly after
+     * playback pauses or stops, an episode ends, or episodes are marked played or unplayed, so
+     * other devices see the progress without waiting for the next sync.
+     *
+     * Upload only: the episode cursor is left alone, since pulling is what moves it. The actions
+     * are remembered instead, so the next sync recognises them when the server sends them back.
+     * Nothing to do when gPodder isn't set up or nothing is queued.
+     *
+     * @throws java.io.IOException when the upload fails; the actions stay queued.
+     */
+    suspend fun uploadPendingEpisodeActions() = withContext(ioDispatcher) {
+        // Serialised with [refreshAll], which also uploads and deletes the queued actions.
+        refreshMutex.withLock {
+            val config = syncPreferences.getGPodderConfig()
+            val pendingActions = pendingActionDao.getAllActions()
+            if (!config.isConfigured || pendingActions.isEmpty()) return@withLock
+            // Remembered before uploading, so an upload that lands just before the process
+            // dies is still recognised. One that fails leaves a key nothing will match.
+            syncPreferences.addEarlyUploadedActions(
+                pendingActions.mapNotNull { pending ->
+                    GPodderTime.parse(pending.timestampIso)?.let {
+                        SyncPreferences.earlyUploadKey(it.epochSecond, pending.episodeAudioUrl)
+                    }
+                }
+            )
+            try {
+                gPodderClient.ensureLogin(config)
+                pushEpisodeActions(config, pendingActions)
+            } catch (err: GPodderException) {
+                if (err.isAuthError) gPodderClient.clearSession()
+                throw err
+            }
+        }
+    }
+
+    /**
+     * Uploads [pendingActions], read from the queue, and deletes them from it; returns the
+     * server's timestamp for the upload. The caller holds [refreshMutex].
+     */
+    private suspend fun pushEpisodeActions(
+        config: GPodderConfig,
+        pendingActions: List<PendingGPodderActionEntity>
+    ): Long {
+        val dtoList = pendingActions.map { pending ->
+            EpisodeActionDto(
+                podcast = pending.podcastFeedUrl,
+                episode = pending.episodeAudioUrl,
+                device = config.deviceId,
+                action = pending.action,
+                // Rows from older versions used ISO_INSTANT; normalise to the API format.
+                timestamp = GPodderTime.parse(pending.timestampIso)?.let(GPodderTime::format),
+                started = pending.startedSec.takeIf { pending.action == "play" },
+                position = pending.positionSec.takeIf { pending.action == "play" },
+                total = pending.totalSec.takeIf { pending.action == "play" }
+            )
+        }
+        val response = gPodderClient.uploadEpisodeActions(config, dtoList)
+        pendingActionDao.deleteActionsUpTo(pendingActions.maxOf { it.id })
+        return response.timestamp
+    }
+
+    /**
+     * @property cursor the episode cursor to store.
+     * @property cursorHeld the cursor stayed where it was, so actions behind it come back next time.
+     */
+    private data class EpisodeSyncResult(val cursor: Long, val cursorHeld: Boolean)
 
     /**
      * Applies a server-side URL rewrite (`update_urls`) to the local library.
