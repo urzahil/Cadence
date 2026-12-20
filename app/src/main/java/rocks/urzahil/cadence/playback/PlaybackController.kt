@@ -127,6 +127,10 @@ class PlaybackController(
                 // service turns into a pause between items. Either way this episode is played,
                 // however its position compares with the duration the feed claims.
                 persistCurrent(queueGPodderAction = true, force = true, markPlayed = true)
+                // Nothing left to play: close the player rather than leave a finished episode
+                // sitting in the mini player. With auto-play off a later episode is still
+                // queued, so the player stays for play to move on to it.
+                if (mediaController?.hasNextMediaItem() == false) clearPlayer()
             }
         }
 
@@ -537,6 +541,15 @@ class PlaybackController(
     fun stopAndClear() {
         stopPositionTicker()
         persistCurrent(queueGPodderAction = true)
+        clearPlayer()
+    }
+
+    /**
+     * Empties the player and takes the episode off screen, without saving progress: callers
+     * have saved it already, and a save here would undo an episode just marked played.
+     */
+    private fun clearPlayer() {
+        stopPositionTicker()
         // Cleared first, so the onIsPlayingChanged(false) that stop() triggers doesn't save again.
         currentGuid.value = null
         mediaController?.let { controller ->
@@ -587,6 +600,12 @@ class PlaybackController(
 
     private suspend fun syncFromController(controller: MediaController) {
         val currentMediaId = controller.currentMediaItem?.mediaId ?: return
+        // The last episode ran out while the app was away: nothing is left to show.
+        if (controller.playbackState == Player.STATE_ENDED && !controller.hasNextMediaItem()) {
+            controller.stop()
+            controller.clearMediaItems()
+            return
+        }
         val episodeWithPodcast = repository.getEpisodeWithPodcast(currentMediaId) ?: return
         val duration = controller.duration.takeIf { it > 0L } ?: episodeWithPodcast.episode.durationMs
         currentGuid.value = currentMediaId
