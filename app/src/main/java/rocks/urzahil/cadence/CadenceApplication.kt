@@ -7,6 +7,7 @@ import rocks.urzahil.cadence.data.local.CadenceDatabase
 import rocks.urzahil.cadence.data.network.UserAgentInterceptor
 import rocks.urzahil.cadence.data.preferences.SyncPreferences
 import rocks.urzahil.cadence.data.refresh.DailyRefreshScheduler
+import rocks.urzahil.cadence.data.refresh.EpisodeActionUploadWorker
 import rocks.urzahil.cadence.data.repository.PodcastRepository
 import rocks.urzahil.cadence.data.rss.RssFeedParser
 import rocks.urzahil.cadence.playback.PlaybackController
@@ -48,7 +49,8 @@ class AppContainer(application: Application) {
         rssFeedParser = RssFeedParser(),
         gPodderClient = GPodderClient(okHttpClient),
         downloadManager = downloadManager,
-        syncPreferences = syncPreferences
+        syncPreferences = syncPreferences,
+        onEpisodeActionsQueued = { EpisodeActionUploadWorker.enqueue(application) }
     )
     val dailyRefreshScheduler: DailyRefreshScheduler = DailyRefreshScheduler(application)
     /** For app-wide work that must outlive any screen. */

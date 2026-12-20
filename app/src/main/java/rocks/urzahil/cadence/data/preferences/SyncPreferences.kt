@@ -9,6 +9,7 @@ import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
@@ -95,6 +96,7 @@ class SyncPreferences(
         val GPODDER_LAST_SUB_SYNC = longPreferencesKey("gpodder_last_sub_sync")
         val GPODDER_LAST_EP_SYNC = longPreferencesKey("gpodder_last_ep_sync")
         val GPODDER_LAST_SYNC_EPOCH = longPreferencesKey("gpodder_last_sync_epoch")
+        val GPODDER_EARLY_UPLOADS = stringSetPreferencesKey("gpodder_early_uploaded_actions")
         val LAST_FEED_REFRESH_EPOCH = longPreferencesKey("last_feed_refresh_epoch")
         val PLAYBACK_SPEED = floatPreferencesKey("playback_speed")
         val SKIP_BACKWARD_SEC = intPreferencesKey("skip_backward_sec")
@@ -226,19 +228,50 @@ class SyncPreferences(
                 prefs.remove(Keys.GPODDER_LAST_SUB_SYNC)
                 prefs.remove(Keys.GPODDER_LAST_EP_SYNC)
                 prefs.remove(Keys.GPODDER_LAST_SYNC_EPOCH)
+                prefs.remove(Keys.GPODDER_EARLY_UPLOADS)
             }
         }
     }
 
+    /**
+     * @param clearEarlyUploads the episode cursor has moved past every action recorded with
+     *   [addEarlyUploadedActions], so the server will not send them back any more.
+     */
     suspend fun updateSyncTimestamps(
         subscriptionSyncSec: Long? = null,
         episodeSyncSec: Long? = null,
-        completedEpochMs: Long = System.currentTimeMillis()
+        completedEpochMs: Long = System.currentTimeMillis(),
+        clearEarlyUploads: Boolean = false
     ) {
         dataStore.edit { prefs ->
             if (subscriptionSyncSec != null) prefs[Keys.GPODDER_LAST_SUB_SYNC] = subscriptionSyncSec
             if (episodeSyncSec != null) prefs[Keys.GPODDER_LAST_EP_SYNC] = episodeSyncSec
             prefs[Keys.GPODDER_LAST_SYNC_EPOCH] = completedEpochMs
+            if (clearEarlyUploads) prefs.remove(Keys.GPODDER_EARLY_UPLOADS)
+        }
+    }
+
+    /**
+     * Episode actions this device uploaded outside a full sync, as [earlyUploadKey]s. Such an
+     * upload can't move the episode cursor (actions from other devices may still be waiting
+     * behind it), so the next sync fetches these actions back; they are recognised here and
+     * not applied over whatever has happened locally since.
+     */
+    suspend fun getEarlyUploadedActions(): Set<String> =
+        dataStore.data.first()[Keys.GPODDER_EARLY_UPLOADS].orEmpty()
+
+    suspend fun addEarlyUploadedActions(keys: Collection<String>) {
+        if (keys.isEmpty()) return
+        dataStore.edit { prefs ->
+            val all = prefs[Keys.GPODDER_EARLY_UPLOADS].orEmpty() + keys
+            // Bounded, in case full syncs keep failing: the newest are the ones that matter.
+            prefs[Keys.GPODDER_EARLY_UPLOADS] = if (all.size <= MAX_EARLY_UPLOADS) {
+                all
+            } else {
+                all.sortedByDescending { it.substringBefore(' ').toLongOrNull() ?: 0L }
+                    .take(MAX_EARLY_UPLOADS)
+                    .toSet()
+            }
         }
     }
 
@@ -250,6 +283,7 @@ class SyncPreferences(
             prefs.remove(Keys.GPODDER_LAST_SUB_SYNC)
             prefs.remove(Keys.GPODDER_LAST_EP_SYNC)
             prefs.remove(Keys.GPODDER_LAST_SYNC_EPOCH)
+            prefs.remove(Keys.GPODDER_EARLY_UPLOADS)
         }
         // After the write, not before: the plaintext must not outlive the disconnect in memory,
         // and clearing first would let a read racing the write re-cache it from the stored
@@ -328,5 +362,9 @@ class SyncPreferences(
         const val MAX_SPEED = 3.0f
         const val MIN_SKIP_SEC = 5
         const val MAX_SKIP_SEC = 120
+        private const val MAX_EARLY_UPLOADS = 1000
+
+        /** Identifies one uploaded episode action: its timestamp (epoch seconds) and episode URL. */
+        fun earlyUploadKey(timestampEpochSec: Long, episodeUrl: String): String = "$timestampEpochSec $episodeUrl"
     }
 }
