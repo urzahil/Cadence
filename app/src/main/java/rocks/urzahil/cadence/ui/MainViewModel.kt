@@ -414,13 +414,15 @@ class MainViewModel(
         serverUrl: String,
         username: String,
         password: String,
-        deviceId: String
+        deviceId: String,
+        onConnected: () -> Unit = {}
     ) {
         viewModelScope.launch {
             _isConnectingGPodder.value = true
             runCatchingCancellable {
                 repository.testAndSaveGPodderConfig(serverUrl, username, password, deviceId)
             }.onSuccess {
+                onConnected()
                 post("Connected to gPodder server! Syncing now...")
                 refreshAll(isStartup = false)
             }.onFailure { err ->

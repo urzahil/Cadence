@@ -21,6 +21,7 @@ import androidx.compose.material.icons.rounded.CloudDone
 import androidx.compose.material.icons.rounded.CloudSync
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.FileDownload
 import androidx.compose.material.icons.rounded.FileUpload
 import androidx.compose.material.icons.rounded.LinkOff
@@ -98,7 +99,13 @@ fun SettingsScreen(
     onSetDailyRefreshTime: (hour: Int, minute: Int) -> Unit,
     onSetDailyRefreshUnmeteredOnly: (Boolean) -> Unit,
     onSetDailyRefreshChargingOnly: (Boolean) -> Unit,
-    onConnectGPodder: (serverUrl: String, username: String, password: String, deviceId: String) -> Unit,
+    onConnectGPodder: (
+        serverUrl: String,
+        username: String,
+        password: String,
+        deviceId: String,
+        onConnected: () -> Unit
+    ) -> Unit,
     onDisconnectGPodder: () -> Unit,
     onSyncNow: () -> Unit,
     onImportOpml: () -> Unit,
@@ -107,24 +114,8 @@ fun SettingsScreen(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
-    var serverUrl by rememberSaveable { mutableStateOf(gPodderConfig.serverUrl) }
-    var username by rememberSaveable { mutableStateOf(gPodderConfig.username) }
-    var password by remember { mutableStateOf(gPodderConfig.password) }
-    var deviceId by rememberSaveable { mutableStateOf(gPodderConfig.deviceId) }
     var confirmClearDownloads by remember { mutableStateOf(false) }
-    // Suggested once per screen; stored config always wins.
-    val suggestedDeviceId = rememberSaveable { GPodderConfig.generateDeviceId() }
-
-    // Fill fields from stored config only while they are still empty, so a later config
-    // update (e.g. sync timestamps after a sync) never overwrites what the user is typing.
-    LaunchedEffect(gPodderConfig.serverUrl, gPodderConfig.username, gPodderConfig.password, gPodderConfig.deviceId) {
-        if (serverUrl.isBlank()) serverUrl = gPodderConfig.serverUrl
-        if (username.isBlank()) username = gPodderConfig.username
-        if (password.isBlank()) password = gPodderConfig.password
-        if (deviceId.isBlank()) deviceId = gPodderConfig.deviceId.ifBlank { suggestedDeviceId }
-    }
-    val deviceIdValid = deviceId.isBlank() || GPodderConfig.isValidDeviceId(deviceId.trim())
-    val serverIsCleartext = serverUrl.trim().startsWith("http://", ignoreCase = true)
+    var showGPodderDialog by rememberSaveable { mutableStateOf(false) }
 
     Scaffold(
         modifier = modifier,
@@ -363,108 +354,22 @@ fun SettingsScreen(
                         }
                     }
 
-                    OutlinedTextField(
-                        value = serverUrl,
-                        onValueChange = { serverUrl = it },
-                        label = { Text("Server URL") },
-                        placeholder = { Text("https://gpodder.net or https://pods.yourdomain.tld") },
-                        singleLine = true,
-                        enabled = !isGPodderBusy,
-                        isError = serverIsCleartext,
-                        supportingText = if (serverIsCleartext) {
-                            { Text("Unencrypted http:// — your password is sent in plain text. Use https:// if your server supports it.") }
-                        } else {
-                            null
-                        },
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
-                        modifier = Modifier.fillMaxWidth()
-                    )
-
-                    OutlinedTextField(
-                        value = username,
-                        onValueChange = { username = it },
-                        label = { Text("Username") },
-                        singleLine = true,
-                        enabled = !isGPodderBusy,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-
-                    var passwordVisible by rememberSaveable { mutableStateOf(false) }
-                    OutlinedTextField(
-                        value = password,
-                        onValueChange = { password = it },
-                        label = { Text("Password") },
-                        visualTransformation = if (passwordVisible) {
-                            VisualTransformation.None
-                        } else {
-                            PasswordVisualTransformation()
-                        },
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                        singleLine = true,
-                        enabled = !isGPodderBusy,
-                        trailingIcon = {
-                            // Long server passwords are easy to mistype with no way to check.
-                            IconButton(onClick = { passwordVisible = !passwordVisible }) {
-                                Icon(
-                                    imageVector = if (passwordVisible) {
-                                        Icons.Rounded.VisibilityOff
-                                    } else {
-                                        Icons.Rounded.Visibility
-                                    },
-                                    contentDescription = if (passwordVisible) "Hide password" else "Show password"
-                                )
-                            }
-                        },
-                        modifier = Modifier.fillMaxWidth()
-                    )
-
-                    OutlinedTextField(
-                        value = deviceId,
-                        onValueChange = { deviceId = it },
-                        label = { Text("Device ID") },
-                        isError = !deviceIdValid,
-                        supportingText = {
-                            Text(
-                                if (deviceIdValid) {
-                                    "Unique name for this phone on your gPodder account"
-                                } else {
-                                    "Use only letters, digits, '.', '-' and '_'"
-                                }
-                            )
-                        },
-                        singleLine = true,
-                        enabled = !isGPodderBusy,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Button(
-                            onClick = { onConnectGPodder(serverUrl, username, password, deviceId) },
-                            enabled = serverUrl.isNotBlank() && username.isNotBlank() && password.isNotBlank() &&
-                                deviceIdValid && !isGPodderBusy,
-                            modifier = Modifier.weight(1f)
+                    if (gPodderConfig.isConfigured) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            if (isGPodderBusy) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier
-                                        .size(18.dp)
-                                        .semantics { contentDescription = "Connecting" },
-                                    strokeWidth = 2.dp
-                                )
-                            } else {
-                                Text(if (gPodderConfig.isConfigured) "Update & Sync" else "Connect & Sync")
-                            }
-                        }
-
-                        if (gPodderConfig.isConfigured) {
                             OutlinedButton(
-                                onClick = {
-                                    password = ""
-                                    onDisconnectGPodder()
-                                },
+                                onClick = { showGPodderDialog = true },
+                                enabled = !isGPodderBusy,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(Icons.Rounded.Edit, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.size(6.dp))
+                                Text("Edit server")
+                            }
+                            OutlinedButton(
+                                onClick = onDisconnectGPodder,
                                 enabled = !isGPodderBusy
                             ) {
                                 Icon(Icons.Rounded.LinkOff, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -472,9 +377,7 @@ fun SettingsScreen(
                                 Text("Disconnect")
                             }
                         }
-                    }
 
-                    if (gPodderConfig.isConfigured) {
                         FilledTonalButton(
                             onClick = onSyncNow,
                             enabled = !isRefreshing && !isGPodderBusy,
@@ -483,6 +386,14 @@ fun SettingsScreen(
                             Icon(Icons.Rounded.Sync, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.size(8.dp))
                             Text(if (isRefreshing) "Syncing..." else "Sync Now")
+                        }
+                    } else {
+                        Button(
+                            onClick = { showGPodderDialog = true },
+                            enabled = !isGPodderBusy,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Set up server")
                         }
                     }
                 }
@@ -585,6 +496,17 @@ fun SettingsScreen(
         }
     }
 
+    if (showGPodderDialog) {
+        GPodderServerDialog(
+            gPodderConfig = gPodderConfig,
+            isBusy = isGPodderBusy,
+            onConnect = { url, user, pass, device ->
+                onConnectGPodder(url, user, pass, device) { showGPodderDialog = false }
+            },
+            onDismiss = { showGPodderDialog = false }
+        )
+    }
+
     if (confirmClearDownloads) {
         ConfirmDialog(
             title = "Delete all downloads?",
@@ -594,6 +516,148 @@ fun SettingsScreen(
             onDismiss = { confirmClearDownloads = false }
         )
     }
+}
+
+@Composable
+private fun GPodderServerDialog(
+    gPodderConfig: GPodderConfig,
+    isBusy: Boolean,
+    onConnect: (serverUrl: String, username: String, password: String, deviceId: String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var serverUrl by rememberSaveable { mutableStateOf(gPodderConfig.serverUrl) }
+    var username by rememberSaveable { mutableStateOf(gPodderConfig.username) }
+    // Not saveable, so the password never lands in the saved instance state.
+    var password by remember { mutableStateOf(gPodderConfig.password) }
+    var deviceId by rememberSaveable {
+        mutableStateOf(gPodderConfig.deviceId.ifBlank { GPodderConfig.generateDeviceId() })
+    }
+    var passwordVisible by rememberSaveable { mutableStateOf(false) }
+
+    // Fill fields from stored config only while they are still empty, so a later config
+    // update (e.g. sync timestamps after a sync) never overwrites what the user is typing.
+    LaunchedEffect(gPodderConfig.serverUrl, gPodderConfig.username, gPodderConfig.password, gPodderConfig.deviceId) {
+        if (serverUrl.isBlank()) serverUrl = gPodderConfig.serverUrl
+        if (username.isBlank()) username = gPodderConfig.username
+        if (password.isBlank()) password = gPodderConfig.password
+        if (deviceId.isBlank()) deviceId = gPodderConfig.deviceId
+    }
+    val deviceIdValid = deviceId.isBlank() || GPodderConfig.isValidDeviceId(deviceId.trim())
+    val serverIsCleartext = serverUrl.trim().startsWith("http://", ignoreCase = true)
+    val canConnect = serverUrl.isNotBlank() && username.isNotBlank() && password.isNotBlank() &&
+        deviceIdValid && !isBusy
+
+    AlertDialog(
+        // Stay open while connecting, so the result isn't lost behind a closed dialog.
+        onDismissRequest = { if (!isBusy) onDismiss() },
+        icon = { Icon(Icons.Rounded.CloudSync, contentDescription = null) },
+        title = { Text("gPodder server") },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text(
+                    text = "Connect gpodder.net or any custom gPodder API v2 server",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                OutlinedTextField(
+                    value = serverUrl,
+                    onValueChange = { serverUrl = it },
+                    label = { Text("Server URL") },
+                    placeholder = { Text("https://gpodder.net or https://pods.yourdomain.tld") },
+                    singleLine = true,
+                    enabled = !isBusy,
+                    isError = serverIsCleartext,
+                    supportingText = if (serverIsCleartext) {
+                        { Text("Unencrypted http:// — your password is sent in plain text. Use https:// if your server supports it.") }
+                    } else {
+                        null
+                    },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                OutlinedTextField(
+                    value = username,
+                    onValueChange = { username = it },
+                    label = { Text("Username") },
+                    singleLine = true,
+                    enabled = !isBusy,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                OutlinedTextField(
+                    value = password,
+                    onValueChange = { password = it },
+                    label = { Text("Password") },
+                    visualTransformation = if (passwordVisible) {
+                        VisualTransformation.None
+                    } else {
+                        PasswordVisualTransformation()
+                    },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                    singleLine = true,
+                    enabled = !isBusy,
+                    trailingIcon = {
+                        // Long server passwords are easy to mistype with no way to check.
+                        IconButton(onClick = { passwordVisible = !passwordVisible }) {
+                            Icon(
+                                imageVector = if (passwordVisible) {
+                                    Icons.Rounded.VisibilityOff
+                                } else {
+                                    Icons.Rounded.Visibility
+                                },
+                                contentDescription = if (passwordVisible) "Hide password" else "Show password"
+                            )
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                OutlinedTextField(
+                    value = deviceId,
+                    onValueChange = { deviceId = it },
+                    label = { Text("Device ID") },
+                    isError = !deviceIdValid,
+                    supportingText = {
+                        Text(
+                            if (deviceIdValid) {
+                                "Unique name for this phone on your gPodder account"
+                            } else {
+                                "Use only letters, digits, '.', '-' and '_'"
+                            }
+                        )
+                    },
+                    singleLine = true,
+                    enabled = !isBusy,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = { onConnect(serverUrl, username, password, deviceId) },
+                enabled = canConnect
+            ) {
+                if (isBusy) {
+                    CircularProgressIndicator(
+                        modifier = Modifier
+                            .size(18.dp)
+                            .semantics { contentDescription = "Connecting" },
+                        strokeWidth = 2.dp
+                    )
+                } else {
+                    Text(if (gPodderConfig.isConfigured) "Save & Sync" else "Connect & Sync")
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss, enabled = !isBusy) { Text("Cancel") }
+        }
+    )
 }
 
 @Composable
