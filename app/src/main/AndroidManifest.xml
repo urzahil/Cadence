@@ -32,6 +32,11 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+            <!-- "Play <show> on Cadence" from the Assistant; see MainActivity.playFromSearch. -->
+            <intent-filter>
+                <action android:name="android.media.action.MEDIA_PLAY_FROM_SEARCH" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
         </activity>
 
         <!--
@@ -39,6 +44,8 @@
             Runs ONLY while audio is actively playing or paused in a media session so
             playback continues with the screen off or the app minimized.
             The only background job is the optional daily refresh (WorkManager, DailyRefreshWorker).
+            It is also the media library Android Auto browses: the last two actions let Auto
+            (and other media browsers) find it.
         -->
         <service
             android:name=".playback.PlaybackService"
@@ -46,8 +53,25 @@
             android:foregroundServiceType="mediaPlayback">
             <intent-filter>
                 <action android:name="androidx.media3.session.MediaSessionService" />
+                <action android:name="androidx.media3.session.MediaLibraryService" />
+                <action android:name="android.media.browse.MediaBrowserService" />
             </intent-filter>
         </service>
+
+        <!--
+            Show and episode artwork for Android Auto's browse lists, which only load content://
+            images. Not exported: Auto is given read access to each image URI it is sent.
+        -->
+        <provider
+            android:name=".playback.ArtworkProvider"
+            android:authorities="${applicationId}.artwork"
+            android:exported="false"
+            android:grantUriPermissions="true" />
+
+        <!-- Lists Cadence as a media app in Android Auto. -->
+        <meta-data
+            android:name="com.google.android.gms.car.application"
+            android:resource="@xml/automotive_app_desc" />
     </application>
 
 </manifest>

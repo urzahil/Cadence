@@ -4,7 +4,6 @@ import android.content.ComponentName
 import android.content.Context
 import android.net.Uri
 import androidx.media3.common.MediaItem
-import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
@@ -37,7 +36,6 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.guava.await
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import java.io.File
 import kotlin.math.abs
 
 /** Everything about playback except the position, which changes every tick (see [PlaybackPosition]). */
@@ -182,13 +180,13 @@ class PlaybackController(
         }
 
         /**
-         * The player moved to another episode in the queue: Next or Previous, or one episode
-         * running into the following one. [onPositionDiscontinuity] has saved the outgoing
-         * episode; this picks the new one up.
+         * The player moved to another episode: Next or Previous, one episode running into the
+         * following one, or an episode started somewhere else (Android Auto) replacing the
+         * queue. [onPositionDiscontinuity] or [saveProgress] has saved the outgoing episode;
+         * this picks the new one up. Our own setMediaItems is let through by the guid check:
+         * startEpisode makes the episode current before it hands it to the player.
          */
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
-            // Our own setMediaItems: startEpisode has already set everything up.
-            if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED) return
             val guid = mediaItem?.mediaId ?: return
             if (guid == currentGuid.value) return
             adoptQueueItem(guid)
@@ -280,9 +278,9 @@ class PlaybackController(
         return UpNextFollower.tail(follower, guid, upNext.map { it.episode.guid })
             .asSequence()
             .mapNotNull { byGuid[it] }
-            .filter { it.episode.audioUrl.isNotBlank() || it.episode.localFilePath != null }
+            .filter(::isPlayable)
             .take(MAX_QUEUED_EPISODES)
-            .map(::buildMediaItem)
+            .map(::buildEpisodeMediaItem)
             .toList()
     }
 
@@ -346,7 +344,11 @@ class PlaybackController(
                     )
                 }
                 _position.value = PlaybackPosition(resumePosition, fresh.episode.durationMs)
-                if (resumePosition > 0L && controller?.currentMediaItem?.mediaId == guid) {
+                // Started from Android Auto, the player already begins at the saved position:
+                // seeking again would only cost a rebuffer.
+                if (resumePosition > 0L && controller?.currentMediaItem?.mediaId == guid &&
+                    abs(controller.currentPosition - resumePosition) > RESUME_TOLERANCE_MS
+                ) {
                     controller.seekTo(resumePosition)
                 }
                 syncQueueTail(guid)
@@ -448,10 +450,10 @@ class PlaybackController(
             fresh = repository.getEpisodeWithPodcast(fresh.episode.guid) ?: fresh
         }
         val episode = fresh.episode
-        val mediaItem = buildMediaItem(fresh)
+        val mediaItem = buildEpisodeMediaItem(fresh)
         val useLocal = mediaItem.localConfiguration?.uri?.scheme == "file"
 
-        val resumePosition = if (episode.isPlayed) 0L else episode.positionMs
+        val resumePosition = resumePositionMs(fresh)
         lastSavedPositionMs = resumePosition
         sessionStartMs = resumePosition
 
@@ -472,31 +474,6 @@ class PlaybackController(
         controller.setPlaybackSpeed(_state.value.playbackSpeed)
         controller.prepare()
         controller.play()
-    }
-
-    /** The player's item for [item]: the downloaded file when there is one, else the stream. */
-    private fun buildMediaItem(item: EpisodeWithPodcast): MediaItem {
-        val episode = item.episode
-        val localFile = episode.localFilePath?.let { File(it) }
-        val useLocal = episode.downloadState == DownloadState.DOWNLOADED && localFile?.exists() == true
-        val mediaUri = if (useLocal) Uri.fromFile(localFile) else Uri.parse(episode.audioUrl)
-
-        val artworkUri = episode.artworkUrl.ifBlank { item.podcast.artworkUrl }
-            .takeIf { it.isNotBlank() }
-            ?.let { Uri.parse(it) }
-
-        val metadata = MediaMetadata.Builder()
-            .setTitle(episode.title)
-            .setArtist(item.podcast.title)
-            .setAlbumTitle(item.podcast.title)
-            .apply { if (artworkUri != null) setArtworkUri(artworkUri) }
-            .build()
-
-        return MediaItem.Builder()
-            .setMediaId(episode.guid)
-            .setUri(mediaUri)
-            .setMediaMetadata(metadata)
-            .build()
     }
 
     fun togglePlayPause() {
@@ -527,6 +504,15 @@ class PlaybackController(
         val controller = mediaController ?: return
         val maxDuration = controller.duration.takeIf { it > 0L } ?: Long.MAX_VALUE
         seekTo((controller.currentPosition + seconds * 1000L).coerceAtMost(maxDuration))
+    }
+
+    /**
+     * Saves where the current episode is, queueing a gPodder action if some of it was heard.
+     * For the service, just before an episode picked in Android Auto replaces it: the player
+     * forgets the outgoing episode's position once the queue is swapped.
+     */
+    fun saveProgress() {
+        persistCurrent(queueGPodderAction = true)
     }
 
     /**
@@ -692,11 +678,7 @@ class PlaybackController(
     }
 
     private companion object {
-        /**
-         * How many episodes to queue behind the one playing. Up Next can hold every unplayed
-         * episode of every subscribed show, the player keeps the whole list in memory, and
-         * nobody steps forward through more than a handful.
-         */
-        const val MAX_QUEUED_EPISODES = 50
+        /** How close the player must already be to the saved position to skip seeking to it. */
+        const val RESUME_TOLERANCE_MS = 2_000L
     }
 }

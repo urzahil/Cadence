@@ -96,6 +96,18 @@ interface EpisodeDao {
     )
     fun observeEpisodesForPodcast(feedUrl: String): Flow<List<EpisodeWithPodcast>>
 
+    /** A show's episodes, newest first: the episode list of a show in Android Auto. */
+    @Transaction
+    @Query(
+        """
+        SELECT * FROM episodes
+        WHERE podcastFeedUrl = :feedUrl
+        ORDER BY publishedAtEpochMs DESC
+        LIMIT :limit
+        """
+    )
+    suspend fun getEpisodesForPodcast(feedUrl: String, limit: Int): List<EpisodeWithPodcast>
+
     @Transaction
     @Query("SELECT * FROM episodes WHERE guid = :guid LIMIT 1")
     fun observeEpisode(guid: String): Flow<EpisodeWithPodcast?>
@@ -282,6 +294,18 @@ interface EpisodeDao {
 
     @Query("SELECT * FROM episodes WHERE downloadState = 'DOWNLOADED'")
     suspend fun getDownloadedEpisodes(): List<EpisodeEntity>
+
+    /** Downloaded episodes of subscribed shows, newest first: the Downloads tab in Android Auto. */
+    @Transaction
+    @Query(
+        """
+        SELECT episodes.* FROM episodes
+        INNER JOIN podcasts ON episodes.podcastFeedUrl = podcasts.feedUrl
+        WHERE episodes.downloadState = 'DOWNLOADED' AND podcasts.isSubscribed = 1
+        ORDER BY episodes.publishedAtEpochMs DESC
+        """
+    )
+    suspend fun getDownloadedEpisodesWithPodcast(): List<EpisodeWithPodcast>
 
     @Query("SELECT * FROM episodes WHERE podcastFeedUrl = :feedUrl AND downloadState IN ('DOWNLOADING', 'DOWNLOADED')")
     suspend fun getEpisodesWithDownloads(feedUrl: String): List<EpisodeEntity>
