@@ -295,18 +295,6 @@ interface EpisodeDao {
     @Query("SELECT * FROM episodes WHERE downloadState = 'DOWNLOADED'")
     suspend fun getDownloadedEpisodes(): List<EpisodeEntity>
 
-    /** Downloaded episodes of subscribed shows, newest first: the Downloads tab in Android Auto. */
-    @Transaction
-    @Query(
-        """
-        SELECT episodes.* FROM episodes
-        INNER JOIN podcasts ON episodes.podcastFeedUrl = podcasts.feedUrl
-        WHERE episodes.downloadState = 'DOWNLOADED' AND podcasts.isSubscribed = 1
-        ORDER BY episodes.publishedAtEpochMs DESC
-        """
-    )
-    suspend fun getDownloadedEpisodesWithPodcast(): List<EpisodeWithPodcast>
-
     @Query("SELECT * FROM episodes WHERE podcastFeedUrl = :feedUrl AND downloadState IN ('DOWNLOADING', 'DOWNLOADED')")
     suspend fun getEpisodesWithDownloads(feedUrl: String): List<EpisodeEntity>
 
