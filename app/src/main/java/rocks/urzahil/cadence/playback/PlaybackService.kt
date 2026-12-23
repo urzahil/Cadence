@@ -25,6 +25,7 @@ import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
 import rocks.urzahil.cadence.CadenceApplication
 import rocks.urzahil.cadence.MainActivity
+import rocks.urzahil.cadence.data.local.DownloadState
 import rocks.urzahil.cadence.data.network.CADENCE_USER_AGENT
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -41,8 +42,8 @@ import kotlinx.coroutines.launch
  * Keeps audio playing when the screen is off or the app is minimized,
  * and stops itself cleanly if the user swipes the app away while not playing.
  *
- * It is also a media library ([MediaLibraryService]): Android Auto browses Up Next, the shows
- * and the downloads through it (see [MediaLibraryTree]) and starts episodes from there.
+ * It is also a media library ([MediaLibraryService]): Android Auto browses Up Next and the
+ * shows through it (see [MediaLibraryTree]) and starts episodes from there.
  */
 @OptIn(UnstableApi::class)
 class PlaybackService : MediaLibraryService() {
@@ -166,14 +167,14 @@ class PlaybackService : MediaLibraryService() {
 
     /**
      * Tells subscribed browsers (Android Auto) to reload a tab when what it lists changes.
-     * Only the lists' membership is compared, so saving progress every few seconds doesn't
-     * make the car reload them.
+     * Only the lists' membership, and in Up Next what is downloaded, is compared, so saving
+     * progress every few seconds doesn't make the car reload them.
      */
     private fun notifyBrowsersOfChanges(session: MediaLibrarySession) {
         val repository = (application as CadenceApplication).container.repository
         serviceScope.launch {
             repository.observeUpNext()
-                .map { list -> list.map { it.episode.guid } }
+                .map { list -> list.map { it.episode.guid to (it.episode.downloadState == DownloadState.DOWNLOADED) } }
                 .distinctUntilChanged()
                 .drop(1)
                 .collect { session.notifyChildrenChanged(MediaLibraryTree.UP_NEXT_ID, it.size, null) }
@@ -184,12 +185,6 @@ class PlaybackService : MediaLibraryService() {
                 .distinctUntilChanged()
                 .drop(1)
                 .collect { session.notifyChildrenChanged(MediaLibraryTree.SHOWS_ID, it.size, null) }
-        }
-        serviceScope.launch {
-            repository.observeDownloadedBytes()
-                .distinctUntilChanged()
-                .drop(1)
-                .collect { session.notifyChildrenChanged(MediaLibraryTree.DOWNLOADS_ID, Int.MAX_VALUE, null) }
         }
     }
 

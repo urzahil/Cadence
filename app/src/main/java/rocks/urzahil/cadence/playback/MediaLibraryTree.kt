@@ -8,13 +8,14 @@ import androidx.annotation.OptIn
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.session.MediaSession.MediaItemsWithStartPosition
+import rocks.urzahil.cadence.data.local.DownloadState
 import rocks.urzahil.cadence.data.local.EpisodeWithPodcast
 import rocks.urzahil.cadence.data.local.PodcastEntity
 import rocks.urzahil.cadence.data.repository.PodcastRepository
 
 /**
- * What Android Auto (and any other media browser) sees of the library: three tabs, Up Next,
- * Shows and Downloads, and the episodes under them.
+ * What Android Auto (and any other media browser) sees of the library: two tabs, Up Next
+ * and Podcasts, and the episodes under them.
  *
  * Episodes are identified by their key, as in the player's queue, so an episode picked in the
  * car resolves to the same item the app would have queued. Browsable nodes use prefixed IDs
@@ -24,13 +25,13 @@ class MediaLibraryTree(
     private val context: Context,
     private val repository: PodcastRepository
 ) {
-    /** The root, with the hints that make Auto show shows as a grid and episodes as a list. */
+    /** The root, with the hints that make Auto show both shows and episodes as compact lists. */
     fun root(): MediaItem = folder(ROOT_ID, "Cadence", MediaMetadata.MEDIA_TYPE_FOLDER_MIXED)
 
     val rootExtras: Bundle
         get() = Bundle().apply {
             putBoolean(CONTENT_STYLE_SUPPORTED, true)
-            putInt(CONTENT_STYLE_BROWSABLE_HINT, CONTENT_STYLE_GRID)
+            putInt(CONTENT_STYLE_BROWSABLE_HINT, CONTENT_STYLE_LIST)
             putInt(CONTENT_STYLE_PLAYABLE_HINT, CONTENT_STYLE_LIST)
         }
 
@@ -41,15 +42,13 @@ class MediaLibraryTree(
     suspend fun children(parentId: String, browserPackage: String): List<MediaItem>? = when {
         parentId == ROOT_ID -> listOf(
             folder(UP_NEXT_ID, "Up Next", MediaMetadata.MEDIA_TYPE_FOLDER_PODCASTS),
-            folder(SHOWS_ID, "Shows", MediaMetadata.MEDIA_TYPE_FOLDER_PODCASTS),
-            folder(DOWNLOADS_ID, "Downloads", MediaMetadata.MEDIA_TYPE_FOLDER_PODCASTS)
+            folder(SHOWS_ID, "Podcasts", MediaMetadata.MEDIA_TYPE_FOLDER_PODCASTS)
         )
         parentId == UP_NEXT_ID ->
-            repository.getUpNext().take(MAX_LIST_SIZE).filter(::isPlayable).map { episode(it, browserPackage) }
+            repository.getUpNext().take(MAX_LIST_SIZE).filter(::isPlayable)
+                .map { episode(it, browserPackage, inUpNext = true) }
         parentId == SHOWS_ID ->
             repository.getSubscribedPodcasts().map { show(it, browserPackage) }
-        parentId == DOWNLOADS_ID ->
-            repository.getDownloadedEpisodes().take(MAX_LIST_SIZE).map { episode(it, browserPackage) }
         parentId.startsWith(SHOW_PREFIX) ->
             repository.getEpisodesForPodcast(parentId.removePrefix(SHOW_PREFIX), MAX_LIST_SIZE)
                 .filter(::isPlayable)
@@ -60,7 +59,7 @@ class MediaLibraryTree(
     /** A single node by its ID: a tab, a show or an episode. */
     suspend fun item(mediaId: String, browserPackage: String): MediaItem? = when (mediaId) {
         ROOT_ID -> root()
-        UP_NEXT_ID, SHOWS_ID, DOWNLOADS_ID -> children(ROOT_ID, browserPackage)?.firstOrNull { it.mediaId == mediaId }
+        UP_NEXT_ID, SHOWS_ID -> children(ROOT_ID, browserPackage)?.firstOrNull { it.mediaId == mediaId }
         else -> if (mediaId.startsWith(SHOW_PREFIX)) {
             repository.getSubscribedPodcasts()
                 .firstOrNull { it.feedUrl == mediaId.removePrefix(SHOW_PREFIX) }
@@ -148,8 +147,16 @@ class MediaLibraryTree(
             .build()
     }
 
-    /** A browse entry for an episode, with how far it has been listened to. */
-    private fun episode(item: EpisodeWithPodcast, browserPackage: String): MediaItem {
+    /**
+     * A browse entry for an episode, with how far it has been listened to. Everything [inUpNext]
+     * is unplayed, so there Auto's "not played" dot is left out and downloaded episodes get its
+     * download icon instead.
+     */
+    private fun episode(
+        item: EpisodeWithPodcast,
+        browserPackage: String,
+        inUpNext: Boolean = false
+    ): MediaItem {
         val episode = item.episode
         val artwork = item.artworkUri()?.let { ArtworkProvider.uriFor(context, it, browserPackage) }
         val extras = Bundle().apply {
@@ -164,7 +171,11 @@ class MediaLibraryTree(
                         )
                     }
                 }
-                else -> putInt(COMPLETION_STATUS, STATUS_NOT_PLAYED)
+                !inUpNext -> putInt(COMPLETION_STATUS, STATUS_NOT_PLAYED)
+            }
+            if (inUpNext) {
+                val downloaded = episode.downloadState == DownloadState.DOWNLOADED
+                putLong(DOWNLOAD_STATUS, if (downloaded) STATUS_DOWNLOADED else STATUS_NOT_DOWNLOADED)
             }
         }
         return MediaItem.Builder()
@@ -191,22 +202,23 @@ class MediaLibraryTree(
         const val ROOT_ID = "cadence:root"
         const val UP_NEXT_ID = "cadence:upnext"
         const val SHOWS_ID = "cadence:shows"
-        const val DOWNLOADS_ID = "cadence:downloads"
         private const val SHOW_PREFIX = "cadence:show:"
 
         /** Long lists are hard to use while driving, and Auto cuts them short anyway. */
         private const val MAX_LIST_SIZE = 100
 
-        // Content style and completion keys Android Auto reads from item extras.
+        // Content style, completion and download keys Android Auto reads from item extras.
         private const val CONTENT_STYLE_SUPPORTED = "android.media.browse.CONTENT_STYLE_SUPPORTED"
         private const val CONTENT_STYLE_BROWSABLE_HINT = "android.media.browse.CONTENT_STYLE_BROWSABLE_HINT"
         private const val CONTENT_STYLE_PLAYABLE_HINT = "android.media.browse.CONTENT_STYLE_PLAYABLE_HINT"
         private const val CONTENT_STYLE_LIST = 1
-        private const val CONTENT_STYLE_GRID = 2
         private const val COMPLETION_STATUS = "android.media.extra.PLAYBACK_STATUS"
         private const val COMPLETION_PERCENTAGE = "androidx.media.MediaItem.Extras.COMPLETION_PERCENTAGE"
         private const val STATUS_NOT_PLAYED = 0
         private const val STATUS_PARTIALLY_PLAYED = 1
         private const val STATUS_FULLY_PLAYED = 2
+        private const val DOWNLOAD_STATUS = "android.media.extra.DOWNLOAD_STATUS"
+        private const val STATUS_NOT_DOWNLOADED = 0L
+        private const val STATUS_DOWNLOADED = 2L
     }
 }

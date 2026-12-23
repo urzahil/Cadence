@@ -110,7 +110,6 @@ class PodcastRepository(
     suspend fun getSubscribedPodcasts(): List<PodcastEntity> = podcastDao.getSubscribedPodcasts()
     suspend fun getEpisodesForPodcast(feedUrl: String, limit: Int): List<EpisodeWithPodcast> =
         episodeDao.getEpisodesForPodcast(feedUrl, limit)
-    suspend fun getDownloadedEpisodes(): List<EpisodeWithPodcast> = episodeDao.getDownloadedEpisodesWithPodcast()
 
     /**
      * The key of the subscribed episode with this audio URL. Episode keys are feed-scoped, so a
