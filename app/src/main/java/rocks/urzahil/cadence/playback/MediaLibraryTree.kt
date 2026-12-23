@@ -15,7 +15,7 @@ import rocks.urzahil.cadence.data.repository.PodcastRepository
 
 /**
  * What Android Auto (and any other media browser) sees of the library: two tabs, Up Next
- * and Shows, and the episodes under them.
+ * and Podcasts, and the episodes under them.
  *
  * Episodes are identified by their key, as in the player's queue, so an episode picked in the
  * car resolves to the same item the app would have queued. Browsable nodes use prefixed IDs
@@ -42,7 +42,7 @@ class MediaLibraryTree(
     suspend fun children(parentId: String, browserPackage: String): List<MediaItem>? = when {
         parentId == ROOT_ID -> listOf(
             folder(UP_NEXT_ID, "Up Next", MediaMetadata.MEDIA_TYPE_FOLDER_PODCASTS),
-            folder(SHOWS_ID, "Shows", MediaMetadata.MEDIA_TYPE_FOLDER_PODCASTS)
+            folder(SHOWS_ID, "Podcasts", MediaMetadata.MEDIA_TYPE_FOLDER_PODCASTS)
         )
         parentId == UP_NEXT_ID ->
             repository.getUpNext().take(MAX_LIST_SIZE).filter(::isPlayable)

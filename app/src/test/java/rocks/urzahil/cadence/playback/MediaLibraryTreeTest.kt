@@ -104,6 +104,7 @@ class MediaLibraryTreeTest {
             listOf(MediaLibraryTree.UP_NEXT_ID, MediaLibraryTree.SHOWS_ID),
             tabs.map { it.mediaId }
         )
+        assertEquals(listOf("Up Next", "Podcasts"), tabs.map { it.mediaMetadata.title.toString() })
         assertTrue(tabs.all { it.mediaMetadata.isBrowsable == true && it.mediaMetadata.isPlayable == false })
     }
 
