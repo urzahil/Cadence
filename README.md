@@ -14,7 +14,7 @@ A clean, Material 3 Expressive Android podcast player built with Kotlin, Jetpack
 - **Custom gPodder v2 Sync**: Connect to `gpodder.net` or any self-hosted gPodder API v2 server with custom URL and authentication (HTTP Basic + session cookies). Syncs both subscriptions and episode playback progress; progress is also uploaded a few seconds after you pause, finish an episode or mark episodes played, without waiting for the next sync.
 - **RSS, Atom & OPML**: Subscribe directly via RSS or Atom feed URL or import/export OPML subscription files.
 - **Refresh When You Need It**: Feeds and gPodder sync run on app startup, when you return to the app (at most every 15 minutes), and when you pull down to refresh or tap Sync Now.
-- **Daily Background Refresh**: One `WorkManager` job a day at a time you choose (07:00 by default), optionally only on Wi-Fi or while charging. Android may run it later than the chosen time to save battery. Turn it off in Settings and the app does no background work at all; there are no alarms or polling.
+- **Daily Background Refresh**: One `WorkManager` job a day at a time you choose (07:00 by default), optionally only on unmetered networks (such as Wi-Fi) or while charging. Android may run it later than the chosen time to save battery. Turn it off in Settings and the app does no background work at all; there are no alarms or polling.
 
 ## License
 
