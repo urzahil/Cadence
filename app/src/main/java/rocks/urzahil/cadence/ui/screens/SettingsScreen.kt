@@ -242,8 +242,8 @@ fun SettingsScreen(
 
                     if (playbackPreferences.autoDownloadNewEpisodes) {
                         SettingsSwitchRow(
-                            title = "Unmetered networks only",
-                            subtitle = "Only auto-download on Wi-Fi or other networks that aren't metered",
+                            title = "Only on unmetered networks",
+                            subtitle = "Waits for Wi-Fi or another unmetered network to download episodes",
                             checked = playbackPreferences.autoDownloadUnmeteredOnly,
                             onCheckedChange = onSetAutoDownloadUnmeteredOnly,
                             indented = true
@@ -741,8 +741,8 @@ private fun DailyRefreshCard(
                     )
                 }
                 SettingsSwitchRow(
-                    title = "Wi-Fi only",
-                    subtitle = "Wait for Wi-Fi or another unmetered network",
+                    title = "Only on unmetered networks",
+                    subtitle = "Waits for Wi-Fi or another unmetered network, which may delay the refresh",
                     checked = settings.unmeteredOnly,
                     onCheckedChange = onSetUnmeteredOnly,
                     indented = true
