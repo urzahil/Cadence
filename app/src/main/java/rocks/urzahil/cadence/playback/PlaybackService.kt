@@ -2,6 +2,7 @@ package rocks.urzahil.cadence.playback
 
 import android.app.PendingIntent
 import android.content.Intent
+import android.os.Bundle
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
@@ -19,7 +20,9 @@ import androidx.media3.session.MediaLibraryService.LibraryParams
 import androidx.media3.session.MediaLibraryService.MediaLibrarySession
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSession.MediaItemsWithStartPosition
+import androidx.media3.session.SessionCommand
 import androidx.media3.session.SessionError
+import androidx.media3.session.SessionResult
 import com.google.common.collect.ImmutableList
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
@@ -135,6 +138,9 @@ class PlaybackService : MediaLibraryService() {
                     if (backChanged) listener.onSeekBackIncrementChanged(back)
                     if (forwardChanged) listener.onSeekForwardIncrementChanged(forward)
                 }
+                if (backChanged || forwardChanged) {
+                    mediaSession?.setMediaButtonPreferences(SkipButtons.create(back, forward))
+                }
             }
         }
 
@@ -150,6 +156,7 @@ class PlaybackService : MediaLibraryService() {
 
         val session = MediaLibrarySession.Builder(this, player, LibraryCallback())
             .setSessionActivity(sessionActivityPendingIntent)
+            .setMediaButtonPreferences(SkipButtons.create(seekBackMs, seekForwardMs))
             .build()
         mediaSession = session
         notifyBrowsersOfChanges(session)
@@ -189,6 +196,40 @@ class PlaybackService : MediaLibraryService() {
     }
 
     private inner class LibraryCallback : MediaLibrarySession.Callback {
+
+        /**
+         * Media3's defaults (apps the system doesn't trust can look but not control), plus the
+         * skip buttons' commands for those that may control playback.
+         */
+        override fun onConnectAsync(
+            session: MediaSession,
+            controller: MediaSession.ControllerInfo
+        ): ListenableFuture<MediaSession.ConnectionResult> {
+            val result = MediaSession.ConnectionResult.AcceptedResultBuilder(session, controller)
+            if (controller.isTrusted) {
+                result.setAvailableSessionCommands(
+                    MediaSession.ConnectionResult.DEFAULT_SESSION_AND_LIBRARY_COMMANDS.buildUpon()
+                        .add(SkipButtons.SKIP_BACK)
+                        .add(SkipButtons.SKIP_FORWARD)
+                        .build()
+                )
+            }
+            return Futures.immediateFuture(result.build())
+        }
+
+        override fun onCustomCommand(
+            session: MediaSession,
+            controller: MediaSession.ControllerInfo,
+            customCommand: SessionCommand,
+            args: Bundle
+        ): ListenableFuture<SessionResult> {
+            when (customCommand) {
+                SkipButtons.SKIP_BACK -> session.player.seekBack()
+                SkipButtons.SKIP_FORWARD -> session.player.seekForward()
+                else -> return super.onCustomCommand(session, controller, customCommand, args)
+            }
+            return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
+        }
 
         override fun onGetLibraryRoot(
             session: MediaLibrarySession,
