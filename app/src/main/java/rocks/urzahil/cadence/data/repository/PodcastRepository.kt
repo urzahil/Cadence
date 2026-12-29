@@ -23,6 +23,7 @@ import rocks.urzahil.cadence.data.network.limitedTo
 import rocks.urzahil.cadence.data.network.readAtMost
 import rocks.urzahil.cadence.data.opml.OpmlManager
 import rocks.urzahil.cadence.data.preferences.GPodderConfig
+import rocks.urzahil.cadence.data.preferences.PlaybackPreferences
 import rocks.urzahil.cadence.data.preferences.SyncPreferences
 import rocks.urzahil.cadence.data.rss.ParsedFeed
 import rocks.urzahil.cadence.data.rss.RssFeedParser
@@ -200,6 +201,17 @@ class PodcastRepository(
 
     /** Waits for running downloads (e.g. auto-downloads a refresh started) to finish. */
     suspend fun awaitActiveDownloads() = downloadManager.awaitActiveDownloads()
+
+    /**
+     * Whether an auto-download failed on a connection problem and another refresh could fetch it
+     * now, on the current network.
+     */
+    suspend fun hasRetryableAutoDownloads(): Boolean = withContext(ioDispatcher) {
+        val prefs = syncPreferences.getPlaybackPreferences()
+        prefs.autoDownloadNewEpisodes && prefs.autoDownloadsAllowedNow() &&
+            episodeDao.getPendingAutoDownloads(System.currentTimeMillis() - AUTO_DOWNLOAD_MAX_AGE_MS)
+                .any { it.downloadState == DownloadState.FAILED }
+    }
 
     /** Stops running downloads; for a background job that is being cancelled. */
     suspend fun cancelActiveDownloads() = downloadManager.cancelActiveDownloads()
@@ -481,7 +493,7 @@ class PodcastRepository(
             }
         }
         if (autoDownloadNew) {
-            if (!playbackPrefs.autoDownloadUnmeteredOnly || isOnUnmeteredNetwork()) {
+            if (playbackPrefs.autoDownloadsAllowedNow()) {
                 episodeDao.getPendingAutoDownloads(publishedSinceMs = autoDownloadCutoffMs)
                     .forEach { downloadEpisode(it) }
             }
@@ -936,6 +948,9 @@ class PodcastRepository(
             artworkUrl != stored.artworkUrl ||
             publishedAtEpochMs != stored.publishedAtEpochMs ||
             (durationMs > 0L && durationMs != stored.durationMs)
+
+    private fun PlaybackPreferences.autoDownloadsAllowedNow(): Boolean =
+        !autoDownloadUnmeteredOnly || isOnUnmeteredNetwork()
 
     private fun isOnUnmeteredNetwork(): Boolean {
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false

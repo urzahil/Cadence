@@ -1,6 +1,7 @@
 package rocks.urzahil.cadence.data.download
 
 import android.media.MediaMetadataRetriever
+import android.util.Log
 import rocks.urzahil.cadence.data.local.DownloadState
 import rocks.urzahil.cadence.data.local.EpisodeDao
 import rocks.urzahil.cadence.data.local.EpisodeEntity
@@ -12,6 +13,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -51,10 +53,15 @@ class EpisodeDownloadManager(
     /** Space a download must leave free, so it can't fill the device. */
     private val reservedBytes: Long = DEFAULT_RESERVED_BYTES,
     /** Length of a downloaded audio file in ms, 0 when unknown; replaceable in tests. */
-    private val readDurationMs: (File) -> Long = { readAudioDurationMs(it) }
+    private val readDurationMs: (File) -> Long = { readAudioDurationMs(it) },
+    /** Waits before each new attempt after a connection problem; replaceable in tests. */
+    private val retryDelaysMs: List<Long> = DEFAULT_RETRY_DELAYS_MS
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val activeDownloads = ConcurrentHashMap<String, Job>()
+
+    /** Downloads being stopped by [cancelActiveDownloads] rather than by the user. */
+    private val interruptedGuids: MutableSet<String> = ConcurrentHashMap.newKeySet()
     private val downloadPermits = Semaphore(maxConcurrentDownloads)
 
     /** Serialises [reconcile] against a download's final move; see both. */
@@ -95,58 +102,7 @@ class EpisodeDownloadManager(
         val tempFile = File(episodesDir(), "${targetFile.name}.part")
         var movedToTarget = false
         try {
-            episodeDao.updateDownloadState(episode.guid, DownloadState.DOWNLOADING, 0f, null, 0L)
-            downloadPermits.withPermit {
-                val call = okHttpClient.newCall(Request.Builder().url(episode.audioUrl).build())
-                // Aborts the blocking socket read as soon as the coroutine is cancelled.
-                call.executeCancellable { response ->
-                    if (!response.isSuccessful) throw IllegalStateException("Download HTTP ${response.code}")
-                    val body = response.body ?: throw IllegalStateException("Empty download body")
-                    val totalBytes = body.contentLength()
-                    // Known size: refuse up front rather than fill the disk and fail half-way.
-                    if (totalBytes > 0) requireFreeSpace(totalBytes)
-                    var downloadedBytes = 0L
-                    var nextSpaceCheckAt = SPACE_CHECK_INTERVAL_BYTES
-                    var lastReportedProgress = -1f
-                    var nextUnknownSizeReportAt = UNKNOWN_SIZE_REPORT_INTERVAL_BYTES
-
-                    body.byteStream().use { input ->
-                        FileOutputStream(tempFile).use { output ->
-                            val buffer = ByteArray(16 * 1024)
-                            while (true) {
-                                currentCoroutineContext().ensureActive()
-                                val read = input.read(buffer)
-                                if (read == -1) break
-                                output.write(buffer, 0, read)
-                                downloadedBytes += read
-                                // Size unknown or wrong: keep checking while writing.
-                                if (downloadedBytes >= nextSpaceCheckAt) {
-                                    requireFreeSpace(0L)
-                                    nextSpaceCheckAt = downloadedBytes + SPACE_CHECK_INTERVAL_BYTES
-                                }
-                                if (totalBytes > 0) {
-                                    val progress = (downloadedBytes.toFloat() / totalBytes).coerceIn(0f, 1f)
-                                    if (progress - lastReportedProgress >= 0.03f) {
-                                        lastReportedProgress = progress
-                                        episodeDao.updateDownloadState(
-                                            episode.guid, DownloadState.DOWNLOADING, progress, null, downloadedBytes
-                                        )
-                                    }
-                                } else if (downloadedBytes >= nextUnknownSizeReportAt) {
-                                    // Size unknown (chunked responses, common with dynamic ad
-                                    // insertion): report bytes so far, with an indeterminate progress.
-                                    nextUnknownSizeReportAt = downloadedBytes + UNKNOWN_SIZE_REPORT_INTERVAL_BYTES
-                                    episodeDao.updateDownloadState(
-                                        episode.guid, DownloadState.DOWNLOADING,
-                                        INDETERMINATE_PROGRESS, null, downloadedBytes
-                                    )
-                                }
-                            }
-                            output.flush()
-                        }
-                    }
-                }
-            }
+            fetchWithRetries(episode, tempFile)
             currentCoroutineContext().ensureActive()
             // Taken for the move and the row that points at it, so [reconcile] can never run
             // between the two and delete the finished file as an orphan. Held only for these
@@ -172,6 +128,10 @@ class EpisodeDownloadManager(
         } catch (err: Throwable) {
             val cancelled = !currentCoroutineContext().job.isActive
             if (!cancelled && err is InsufficientStorageException) _storageFailures.tryEmit(episode)
+            // The only trace of why a download failed; the URL is left out, it can hold a private token.
+            if (!cancelled) Log.w(TAG, "Download failed: ${(err as? DownloadHttpException)?.message ?: err.javaClass.simpleName}")
+            // Neither is the episode's fault: an auto-download stays pending for the next refresh.
+            val tryAgainLater = if (cancelled) episode.guid in interruptedGuids else isTransient(err)
             // Cleanup must run even though the coroutine may already be cancelled.
             withContext(NonCancellable) {
                 tempFile.delete()
@@ -183,11 +143,89 @@ class EpisodeDownloadManager(
                     if (cancelled) DownloadState.NONE else DownloadState.FAILED,
                     0f,
                     null,
-                    0L
+                    0L,
+                    keepAutoDownloadPending = tryAgainLater
                 )
             }
             // Deliberately not rethrown: a cancelled call surfaces as an IOException, and
             // rethrowing it from this supervisor scope would reach the uncaught-exception handler.
+        }
+    }
+
+    /**
+     * Fetches the audio into [tempFile], starting over after a connection problem. One dropped
+     * connection must not fail the download: in the daily background refresh nobody is there to
+     * tap "Retry download", and Wi-Fi often drops or reconnects while the device is asleep.
+     */
+    private suspend fun fetchWithRetries(episode: EpisodeEntity, tempFile: File) {
+        var attempt = 0
+        while (true) {
+            try {
+                episodeDao.updateDownloadState(
+                    episode.guid, DownloadState.DOWNLOADING, 0f, null, 0L, keepAutoDownloadPending = true
+                )
+                downloadPermits.withPermit { fetch(episode, tempFile) }
+                return
+            } catch (err: IOException) {
+                currentCoroutineContext().ensureActive()
+                if (attempt >= retryDelaysMs.size || !isTransient(err)) throw err
+                // Outside the permit, so other downloads can go ahead meanwhile.
+                delay(retryDelaysMs[attempt++])
+            }
+        }
+    }
+
+    private suspend fun fetch(episode: EpisodeEntity, tempFile: File) {
+        val call = okHttpClient.newCall(Request.Builder().url(episode.audioUrl).build())
+        // Aborts the blocking socket read as soon as the coroutine is cancelled.
+        call.executeCancellable { response ->
+            if (!response.isSuccessful) throw DownloadHttpException(response.code)
+            val body = response.body ?: throw IllegalStateException("Empty download body")
+            val totalBytes = body.contentLength()
+            // Known size: refuse up front rather than fill the disk and fail half-way.
+            if (totalBytes > 0) requireFreeSpace(totalBytes)
+            var downloadedBytes = 0L
+            var nextSpaceCheckAt = SPACE_CHECK_INTERVAL_BYTES
+            var lastReportedProgress = -1f
+            var nextUnknownSizeReportAt = UNKNOWN_SIZE_REPORT_INTERVAL_BYTES
+
+            body.byteStream().use { input ->
+                FileOutputStream(tempFile).use { output ->
+                    val buffer = ByteArray(16 * 1024)
+                    while (true) {
+                        currentCoroutineContext().ensureActive()
+                        val read = input.read(buffer)
+                        if (read == -1) break
+                        output.write(buffer, 0, read)
+                        downloadedBytes += read
+                        // Size unknown or wrong: keep checking while writing.
+                        if (downloadedBytes >= nextSpaceCheckAt) {
+                            requireFreeSpace(0L)
+                            nextSpaceCheckAt = downloadedBytes + SPACE_CHECK_INTERVAL_BYTES
+                        }
+                        if (totalBytes > 0) {
+                            val progress = (downloadedBytes.toFloat() / totalBytes).coerceIn(0f, 1f)
+                            if (progress - lastReportedProgress >= 0.03f) {
+                                lastReportedProgress = progress
+                                episodeDao.updateDownloadState(
+                                    episode.guid, DownloadState.DOWNLOADING, progress, null, downloadedBytes,
+                                    keepAutoDownloadPending = true
+                                )
+                            }
+                        } else if (downloadedBytes >= nextUnknownSizeReportAt) {
+                            // Size unknown (chunked responses, common with dynamic ad
+                            // insertion): report bytes so far, with an indeterminate progress.
+                            nextUnknownSizeReportAt = downloadedBytes + UNKNOWN_SIZE_REPORT_INTERVAL_BYTES
+                            episodeDao.updateDownloadState(
+                                episode.guid, DownloadState.DOWNLOADING,
+                                INDETERMINATE_PROGRESS, null, downloadedBytes,
+                                keepAutoDownloadPending = true
+                            )
+                        }
+                    }
+                    output.flush()
+                }
+            }
         }
     }
 
@@ -239,11 +277,18 @@ class EpisodeDownloadManager(
 
     /**
      * Cancels every running download and waits for them to unwind; each resets its own state to
-     * [DownloadState.NONE]. Used when the job that started them is stopped — downloads run on
-     * this class's own scope, so they outlive their caller unless cancelled here.
+     * [DownloadState.NONE], and auto-downloads stay pending for the next refresh. Used
+     * when the job that started them is stopped — downloads run on this class's own scope, so
+     * they outlive their caller unless cancelled here.
      */
     suspend fun cancelActiveDownloads() {
-        activeDownloads.values.toList().forEach { it.cancelAndJoinSafely() }
+        val downloads = activeDownloads.toMap()
+        interruptedGuids += downloads.keys
+        try {
+            downloads.values.forEach { it.cancelAndJoinSafely() }
+        } finally {
+            interruptedGuids -= downloads.keys
+        }
     }
 
     /** Throws when writing [additionalBytes] more would leave less than [reservedBytes] free. */
@@ -270,6 +315,18 @@ class EpisodeDownloadManager(
     }
 
     companion object {
+        private const val TAG = "EpisodeDownload"
+
+        /** Long enough in total to ride out a Wi-Fi reconnect. */
+        private val DEFAULT_RETRY_DELAYS_MS = listOf(2_000L, 10_000L, 30_000L)
+
+        /** Whether the same download may well succeed later: connection problems and busy servers. */
+        private fun isTransient(err: Throwable): Boolean = when (err) {
+            is InsufficientStorageException -> false
+            is DownloadHttpException -> err.code in setOf(408, 425, 429) || err.code >= 500
+            else -> err is IOException
+        }
+
         /** 200 MB: enough headroom for the system and other apps. */
         const val DEFAULT_RESERVED_BYTES = 200L * 1024 * 1024
 
@@ -306,3 +363,5 @@ class EpisodeDownloadManager(
 
 class InsufficientStorageException(val needed: Long, val available: Long) :
     IOException("Not enough storage: need $needed bytes, $available available")
+
+class DownloadHttpException(val code: Int) : IOException("Download HTTP $code")

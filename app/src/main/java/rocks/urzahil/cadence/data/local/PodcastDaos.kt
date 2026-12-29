@@ -251,14 +251,18 @@ interface EpisodeDao {
         playedAtEpochMs: Long = System.currentTimeMillis()
     )
 
-    /** Also settles any pending auto-download: the episode has been downloaded, or tried. */
-    @Query("UPDATE episodes SET downloadState = :state, downloadProgress = :progress, localFilePath = :localFilePath, fileSizeBytes = :fileSizeBytes, autoDownloadPending = 0 WHERE guid = :guid")
+    /**
+     * Also settles any pending auto-download, unless [keepAutoDownloadPending]: then an episode
+     * waiting to be auto-downloaded still is, and a later refresh tries it again.
+     */
+    @Query("UPDATE episodes SET downloadState = :state, downloadProgress = :progress, localFilePath = :localFilePath, fileSizeBytes = :fileSizeBytes, autoDownloadPending = CASE WHEN :keepAutoDownloadPending THEN autoDownloadPending ELSE 0 END WHERE guid = :guid")
     suspend fun updateDownloadState(
         guid: String,
         state: DownloadState,
         progress: Float,
         localFilePath: String?,
-        fileSizeBytes: Long
+        fileSizeBytes: Long,
+        keepAutoDownloadPending: Boolean = false
     )
 
     @Query("UPDATE episodes SET downloadState = 'NONE', downloadProgress = 0, localFilePath = NULL, fileSizeBytes = 0 WHERE downloadState = 'DOWNLOADING'")
@@ -271,8 +275,9 @@ interface EpisodeDao {
     suspend fun clearAllAutoDownloadPending()
 
     /**
-     * Deferred auto-downloads that still apply: the show is still subscribed, and the episode
-     * is unplayed, not downloaded and published at or after [publishedSinceMs]. Newest first.
+     * Auto-downloads still to do (deferred, interrupted, or failed on a connection problem) that
+     * still apply: the show is still subscribed, and the episode is unplayed, not downloaded and
+     * published at or after [publishedSinceMs]. Newest first.
      */
     @Query(
         """
@@ -281,7 +286,7 @@ interface EpisodeDao {
         WHERE episodes.autoDownloadPending = 1
           AND podcasts.isSubscribed = 1
           AND episodes.isPlayed = 0
-          AND episodes.downloadState = 'NONE'
+          AND episodes.downloadState IN ('NONE', 'FAILED')
           AND episodes.audioUrl != ''
           AND episodes.publishedAtEpochMs >= :publishedSinceMs
         ORDER BY episodes.publishedAtEpochMs DESC

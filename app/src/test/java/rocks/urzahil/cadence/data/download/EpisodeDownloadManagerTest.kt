@@ -16,8 +16,10 @@ import kotlinx.coroutines.withTimeout
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.SocketPolicy
 import okio.Buffer
 import org.junit.After
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -55,7 +57,7 @@ class EpisodeDownloadManagerTest {
         legacyDir = tmp.newFolder("legacy")
         manager = EpisodeDownloadManager(
             downloadDir, OkHttpClient(), database.episodeDao(), listOf(legacyDir),
-            availableBytes = { Long.MAX_VALUE / 2 }
+            availableBytes = { Long.MAX_VALUE / 2 }, retryDelaysMs = listOf(10L, 10L)
         )
         runBlocking { database.podcastDao().upsertPodcast(PodcastEntity(feedUrl = feedUrl, title = "Show")) }
     }
@@ -150,12 +152,47 @@ class EpisodeDownloadManagerTest {
 
     @Test
     fun httpErrorMarksDownloadFailed() = runBlocking {
-        server.enqueue(MockResponse().setResponseCode(500))
+        server.enqueue(MockResponse().setResponseCode(404))
         val episode = insertEpisode("ep1")
 
         manager.downloadEpisode(episode)
         awaitCondition { state(episode.guid).downloadState == DownloadState.FAILED }
         awaitCondition { !manager.isDownloading(episode.guid) }
+        // The file isn't there: asking again won't help.
+        assertEquals(1, server.requestCount)
+    }
+
+    // Regression: a single dropped connection failed the download.
+    @Test
+    fun droppedConnectionIsRetriedFromTheStart() = runBlocking {
+        val bytes = ByteArray(256 * 1024) { it.toByte() }
+        server.enqueue(
+            MockResponse().setBody(Buffer().write(bytes)).setSocketPolicy(SocketPolicy.DISCONNECT_DURING_RESPONSE_BODY)
+        )
+        server.enqueue(MockResponse().setResponseCode(503))
+        server.enqueue(MockResponse().setBody(Buffer().write(bytes)))
+        val episode = insertEpisode("ep1")
+
+        manager.downloadEpisode(episode)
+        manager.awaitActiveDownloads()
+
+        val stored = state(episode.guid)
+        assertEquals(DownloadState.DOWNLOADED, stored.downloadState)
+        assertArrayEquals(bytes, File(stored.localFilePath!!).readBytes())
+        assertEquals(3, server.requestCount)
+    }
+
+    @Test
+    fun downloadFailsOnceRetriesRunOut() = runBlocking {
+        repeat(3) { server.enqueue(MockResponse().setResponseCode(503)) }
+        val episode = insertEpisode("ep1")
+
+        manager.downloadEpisode(episode)
+        manager.awaitActiveDownloads()
+
+        assertEquals(DownloadState.FAILED, state(episode.guid).downloadState)
+        assertEquals(3, server.requestCount)
+        assertTrue(downloadDir.listFiles()!!.isEmpty())
     }
 
     // Regression: cancelling used to leave the row stuck in DOWNLOADING and the .part file behind.
