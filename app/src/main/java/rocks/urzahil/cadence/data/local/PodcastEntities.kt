@@ -80,8 +80,10 @@ data class EpisodeEntity(
     val upNextRank: Long? = null,
     /**
      * Picked for auto-download when it first appeared, but not downloaded yet: the network
-     * didn't allow it at the time ("unmetered networks only" on mobile data). A later refresh
-     * on an allowed network downloads it. Cleared by any download state change.
+     * didn't allow it at the time ("unmetered networks only" on mobile data), or the download
+     * was interrupted or failed on a connection problem. A later refresh on an allowed network
+     * downloads it. Cleared once it is downloaded, cancelled or deleted by the user, or fails
+     * for a reason that trying again won't fix.
      */
     val autoDownloadPending: Boolean = false
 )

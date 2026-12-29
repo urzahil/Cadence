@@ -17,6 +17,7 @@ import rocks.urzahil.cadence.data.opml.OpmlManager
 import rocks.urzahil.cadence.data.preferences.SyncPreferences
 import rocks.urzahil.cadence.data.rss.RssFeedParser
 import rocks.urzahil.cadence.testutil.TestFeeds
+import rocks.urzahil.cadence.testutil.awaitCondition
 import rocks.urzahil.cadence.testutil.inMemoryDatabase
 import rocks.urzahil.cadence.testutil.testSyncPreferences
 import kotlinx.coroutines.Dispatchers
@@ -55,6 +56,7 @@ import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 @RunWith(RobolectricTestRunner::class)
@@ -95,7 +97,9 @@ class PodcastRepositoryTest {
             okHttpClient = http,
             rssFeedParser = RssFeedParser(),
             gPodderClient = GPodderClient(http),
-            downloadManager = EpisodeDownloadManager(tmp.newFolder("episodes"), http, database.episodeDao()),
+            downloadManager = EpisodeDownloadManager(
+                tmp.newFolder("episodes"), http, database.episodeDao(), retryDelaysMs = emptyList()
+            ),
             syncPreferences = prefs,
             onEpisodeActionsQueued = { actionsQueued.incrementAndGet() }
         )
@@ -985,5 +989,83 @@ class PodcastRepositoryTest {
         repository.refreshAll()
         repository.awaitActiveDownloads()
         assertEquals(DownloadState.NONE, database.episodeDao().getEpisode(ep2)!!.downloadState)
+    }
+
+    /** Subscribes with auto-download on, then publishes ep-2, served by [audio]. Returns its key. */
+    private suspend fun publishAutoDownloadedEpisode(audio: () -> MockResponse): String {
+        prefs.setAutoDownloadNewEpisodes(true)
+        setUnmetered(true)
+        routes["GET /two.mp3"] = audio
+        val one = TestFeeds.Item(guid = "ep-1", title = "One", audioPath = "/one.mp3", pubDate = daysAgo(3))
+        val two = TestFeeds.Item(guid = "ep-2", title = "Two", audioPath = "/two.mp3", pubDate = daysAgo(1))
+        serveFeed("/feed.xml", "Show", listOf(one))
+        val feedUrl = url("/feed.xml")
+        repository.subscribeToFeed(feedUrl)
+        serveFeed("/feed.xml", "Show", listOf(one, two))
+        return episodeKey(feedUrl, "ep-2")
+    }
+
+    // Regression: a failed auto-download was never tried again, only by tapping "Retry download".
+    @Test
+    fun autoDownloadThatFailedOnAConnectionProblemIsRetriedByTheNextRefresh() = runBlocking {
+        val ep2 = publishAutoDownloadedEpisode { MockResponse().setResponseCode(503) }
+        repository.refreshAll()
+        repository.awaitActiveDownloads()
+        assertEquals(DownloadState.FAILED, database.episodeDao().getEpisode(ep2)!!.downloadState)
+        assertTrue(repository.hasRetryableAutoDownloads())
+
+        routes["GET /two.mp3"] = { MockResponse().setBody("audio") }
+        repository.refreshAll()
+        repository.awaitActiveDownloads()
+        val downloaded = database.episodeDao().getEpisode(ep2)!!
+        assertEquals(DownloadState.DOWNLOADED, downloaded.downloadState)
+        assertFalse(downloaded.autoDownloadPending)
+        assertFalse(repository.hasRetryableAutoDownloads())
+    }
+
+    @Test
+    fun autoDownloadOfAMissingFileIsNotRetried() = runBlocking {
+        val ep2 = publishAutoDownloadedEpisode { MockResponse().setResponseCode(404) }
+        repository.refreshAll()
+        repository.awaitActiveDownloads()
+        assertEquals(DownloadState.FAILED, database.episodeDao().getEpisode(ep2)!!.downloadState)
+        assertFalse(repository.hasRetryableAutoDownloads())
+
+        repository.refreshAll()
+        repository.awaitActiveDownloads()
+        assertEquals(1, requests.count { it.path == "/two.mp3" })
+    }
+
+    private fun slowAudio() = MockResponse()
+        .setBody("x".repeat(1024 * 1024))
+        .throttleBody(16 * 1024, 100, TimeUnit.MILLISECONDS)
+
+    // Regression: when Android stopped the daily job mid-download, the episode was dropped for good.
+    @Test
+    fun autoDownloadStoppedWithItsJobResumesOnTheNextRefresh() = runBlocking {
+        val ep2 = publishAutoDownloadedEpisode { slowAudio() }
+        repository.refreshAll()
+        awaitCondition { database.episodeDao().getEpisode(ep2)!!.downloadProgress > 0f }
+        repository.cancelActiveDownloads()
+        assertEquals(DownloadState.NONE, database.episodeDao().getEpisode(ep2)!!.downloadState)
+
+        routes["GET /two.mp3"] = { MockResponse().setBody("audio") }
+        repository.refreshAll()
+        repository.awaitActiveDownloads()
+        assertEquals(DownloadState.DOWNLOADED, database.episodeDao().getEpisode(ep2)!!.downloadState)
+    }
+
+    @Test
+    fun autoDownloadCancelledByTheUserStaysCancelled() = runBlocking {
+        val ep2 = publishAutoDownloadedEpisode { slowAudio() }
+        repository.refreshAll()
+        awaitCondition { database.episodeDao().getEpisode(ep2)!!.downloadProgress > 0f }
+        repository.cancelDownload(ep2)
+        repository.awaitActiveDownloads()
+
+        repository.refreshAll()
+        repository.awaitActiveDownloads()
+        assertEquals(DownloadState.NONE, database.episodeDao().getEpisode(ep2)!!.downloadState)
+        assertEquals(1, requests.count { it.path == "/two.mp3" })
     }
 }
