@@ -17,6 +17,7 @@ import rocks.urzahil.cadence.data.opml.OpmlManager
 import rocks.urzahil.cadence.data.preferences.SyncPreferences
 import rocks.urzahil.cadence.data.rss.RssFeedParser
 import rocks.urzahil.cadence.testutil.TestFeeds
+import rocks.urzahil.cadence.testutil.TestFeeds.daysAgo
 import rocks.urzahil.cadence.testutil.awaitCondition
 import rocks.urzahil.cadence.testutil.inMemoryDatabase
 import rocks.urzahil.cadence.testutil.testSyncPreferences
@@ -51,9 +52,6 @@ import org.robolectric.Shadows.shadowOf
 import org.robolectric.shadows.ShadowNetworkCapabilities
 import java.io.ByteArrayInputStream
 import java.time.Instant
-import java.time.ZoneOffset
-import java.time.ZonedDateTime
-import java.time.format.DateTimeFormatter
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
@@ -122,7 +120,7 @@ class PodcastRepositoryTest {
 
     private val twoEpisodes = listOf(
         TestFeeds.Item(guid = "ep-1", title = "One", audioPath = "/one.mp3"),
-        TestFeeds.Item(guid = "ep-2", title = "Two", audioPath = "/two.mp3", pubDate = "Tue, 02 Dec 2026 10:00:00 GMT")
+        TestFeeds.Item(guid = "ep-2", title = "Two", audioPath = "/two.mp3", pubDate = daysAgo(9))
     )
 
     // Regression: upsertPodcast used REPLACE, which cascaded and deleted every episode.
@@ -333,7 +331,7 @@ class PodcastRepositoryTest {
     @Test
     fun upNextFollowsTheUsersOrderThenPutsNewEpisodesAfterIt() = runBlocking {
         val threeEpisodes = twoEpisodes + TestFeeds.Item(
-            guid = "ep-3", title = "Three", audioPath = "/three.mp3", pubDate = "Wed, 03 Dec 2026 10:00:00 GMT"
+            guid = "ep-3", title = "Three", audioPath = "/three.mp3", pubDate = daysAgo(8)
         )
         serveFeed("/feed.xml", "Show", threeEpisodes)
         val feedUrl = url("/feed.xml")
@@ -350,7 +348,7 @@ class PodcastRepositoryTest {
         // A newly published episode joins after the ordered ones, and a refresh keeps the order.
         serveFeed(
             "/feed.xml", "Show",
-            threeEpisodes + TestFeeds.Item(guid = "ep-4", title = "Four", audioPath = "/four.mp3", pubDate = "Thu, 04 Dec 2026 10:00:00 GMT")
+            threeEpisodes + TestFeeds.Item(guid = "ep-4", title = "Four", audioPath = "/four.mp3", pubDate = daysAgo(7))
         )
         repository.refreshAll()
         assertEquals(listOf("Three", "One", "Two", "Four"), titles())
@@ -931,9 +929,6 @@ class PodcastRepositoryTest {
         if (unmetered) shadowOf(caps).addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
         shadowOf(cm).setNetworkCapabilities(cm.activeNetwork, caps)
     }
-
-    private fun daysAgo(days: Long): String =
-        DateTimeFormatter.RFC_1123_DATE_TIME.format(ZonedDateTime.now(ZoneOffset.UTC).minusDays(days))
 
     // Regression: an episode first seen on mobile data with "unmetered networks only" was never
     // auto-downloaded, because only the refresh that inserted it ever considered it.
