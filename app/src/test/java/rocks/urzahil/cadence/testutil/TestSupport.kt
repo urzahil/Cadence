@@ -12,6 +12,9 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeout
 import java.io.File
+import java.time.ZoneOffset
+import java.time.ZonedDateTime
+import java.time.format.DateTimeFormatter
 
 fun inMemoryDatabase(context: Context): CadenceDatabase =
     Room.inMemoryDatabaseBuilder(context, CadenceDatabase::class.java).build()
@@ -30,11 +33,18 @@ suspend fun awaitCondition(timeoutMs: Long = 10_000, condition: suspend () -> Bo
 }
 
 object TestFeeds {
+    /**
+     * A `pubDate` [days] before now. Up Next and auto-download only take recent episodes, so a
+     * fixed date would make tests start failing once it is old enough.
+     */
+    fun daysAgo(days: Long): String =
+        DateTimeFormatter.RFC_1123_DATE_TIME.format(ZonedDateTime.now(ZoneOffset.UTC).minusDays(days))
+
     data class Item(
         val guid: String?,
         val title: String,
         val audioPath: String,
-        val pubDate: String = "Mon, 01 Dec 2026 10:00:00 GMT",
+        val pubDate: String = daysAgo(10),
         val duration: String = "1:00:00"
     )
 
